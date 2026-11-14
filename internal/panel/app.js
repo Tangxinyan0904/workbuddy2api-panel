@@ -169,6 +169,7 @@ function fmtLocalDateTime(ms) {
    行为逐位一致，前端自己减 N 小时会多算/少算一个边界桶。 */
 const TRANGE_PRESETS = [
   ['today', '今天'],
+  ['yesterday', '昨天'],
   ['24', '近 24 小时'],
   ['72', '近 3 天'],
   ['168', '近 7 天'],
@@ -279,6 +280,15 @@ function trangeQuery(id, rolling) {
   }
   if (st.preset === 'today') {
     q.set('from', sec(trangeMidnight()));
+    return q;
+  }
+  if (st.preset === 'yesterday') {
+    // 昨天 00:00 → 23:59:59。上界必须落在昨天之内：服务端按「桶起点 ≤ to」入窗，
+    // 发今天 00:00 会把今天第一个小时的桶也算进来。
+    const from = trangeMidnight();
+    from.setDate(from.getDate() - 1);
+    q.set('from', sec(from));
+    q.set('to', sec(trangeMidnight()) - 1);
     return q;
   }
   if (st.preset === '0') {
@@ -531,6 +541,50 @@ function syncGroupFilter() {
     '<option value="' + esc(g) + '">' + esc(g) + ' (' +
     lastAccountsList.filter(s => s.group === g).length + ')</option>').join(''));
   sel.value = accGroupFilter;
+}
+
+// accBucket 账号在「账号池概况」里归哪一列。判定顺序与 renderAccounts 行内的状态标签
+// 逐条对应（禁用 > 暂停 > 冷却 > 保留积分 > 疑似失效 > 可用）：一个账号只进一列，
+// 概况的数字才和下面表格里数出来的一致。改行内标签的判定时这里要跟着改。
+function accBucket(s, now) {
+  if (s.disabled) return 'disabled';
+  if (s.paused) return 'paused';
+  if ((s.cool_remaining_sec || 0) > 0 || new Date(s.breaker_until || 0) > now || new Date(s.degrade_until || 0) > now) return 'cooling';
+  if (s.reserve_blocked) return 'reserve';
+  if (s.session_dead_fails > 0) return 'suspect';
+  return 'ok';
+}
+
+// poolSummary 按域（国内 / 国际）与全池汇总账号数、各状态账号数与积分。
+// 域的口径同账号表的分类标签：realm === 'global' 是国际版，其余都算国内版。
+function poolSummary(accounts, now) {
+  const blank = () => ({ total: 0, ok: 0, reserve: 0, cooling: 0, suspect: 0, paused: 0, disabled: 0, credits: 0, creditsTotal: 0 });
+  const sum = { cn: blank(), global: blank(), all: blank() };
+  for (const s of accounts || []) {
+    const b = accBucket(s, now);
+    for (const r of [s.realm === 'global' ? sum.global : sum.cn, sum.all]) {
+      r.total++;
+      r[b]++;
+      // 企业版不限量（credits_total === -1）没有可相加的额度，不进积分合计。
+      if (s.credits_total !== -1) {
+        r.credits += s.credits || 0;
+        r.creditsTotal += Math.max(0, s.credits_total || 0);
+      }
+    }
+  }
+  return sum;
+}
+
+function renderPoolSummary(d) {
+  const sum = poolSummary(d.accounts, Date.now());
+  // 0 一律淡化、非零才按语义上色：扫一眼只看到有事的格子。
+  const cell = (n, tone) => '<td class="num ' + (n ? tone : 'zero') + '">' + n + '</td>';
+  const row = (name, r, cls) => '<tr' + (cls ? ' class="' + cls + '"' : '') + '><td>' + name + '</td>' +
+    '<td class="num">' + r.total + '</td>' +
+    cell(r.ok, 'good') + cell(r.reserve, 'warn') + cell(r.cooling, 'warn') +
+    cell(r.suspect, 'warn') + cell(r.paused, 'warn') + cell(r.disabled, 'bad') +
+    '<td class="num">' + (r.creditsTotal > 0 ? r.credits + ' / ' + r.creditsTotal : r.credits) + '</td></tr>';
+  setHTML($('sumBody'), row('国内版', sum.cn) + row('国际版', sum.global) + row('合计', sum.all, 'all'));
 }
 
 function renderAccounts(list) {
@@ -928,15 +982,6 @@ async function loadOverview(quiet) {
       }
     }
     const previousUpdate = typeof updateData !== 'undefined' ? updateData : null;
-    $('sTotal').textContent = d.total;
-    $('sHealthy').textContent = d.healthy;
-    $('sCooling').textContent = d.cooling;
-    $('sDisabled').textContent = d.disabled;
-    // 暂停选号单列（issue #125）：它只关选号、照常签到保活，与禁用是两种状态。
-    if ($('sPaused')) $('sPaused').textContent = d.paused == null ? '-' : d.paused;
-    const remSum = (d.accounts || []).reduce((a, s) => a + (s.credits || 0), 0);
-  const totSum = (d.accounts || []).reduce((a, s) => a + (s.credits_total || 0), 0);
-  $('sCredits').textContent = totSum > 0 ? remSum + ' / ' + totSum : remSum;
     $('sSticky').textContent = d.sticky_sessions;
     if (typeof renderUpdateStatus === 'function') renderUpdateStatus(d.update || { current_version: d.version });
     if (d.update && d.update.update_available &&
@@ -957,6 +1002,8 @@ async function loadOverview(quiet) {
       renderAccounts(d.accounts || []);
       renderModelLocks(d.model_locks);
     }
+    // 概况每轮都重算：熔断 / 降权到期是按浏览器时钟判的，载荷没变也可能换列。
+    renderPoolSummary(d);
     // 到期提醒随首页统计一起刷新：只用响应里已有的最早到期快照，零上游请求。
     renderExpirySnapshot(d);
   } catch (e) {
@@ -1966,6 +2013,7 @@ const CFG_MAP = {
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
   idle_weight_per_hour: ['pool', 'idle_weight_per_hour'], idle_weight_max: ['pool', 'idle_weight_max'],
   reserve_credits: ['pool', 'reserve_credits'],
+  restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   ttl: ['session_sticky', 'ttl'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
@@ -3239,6 +3287,35 @@ function renderUsageDim() {
   $('usDimNote').textContent = rows.length + ' 行 · 请求数含失败尝试';
 }
 
+/* renderUsageModels 「模型用量」表：每个模型（按域分开）在所选时间范围内的用量、缓存命中率
+   与积分消耗，一行看全。数据是 /panel/api/usage 的 by_realm_model，行序由后端按合计
+   Token 降序给出。积分三列只在该行有积分样本时出数——没观测到 ≠ 没消耗。 */
+function renderUsageModels(d) {
+  const rows = d.by_realm_model || [];
+  const hours = Number(d.window_hours || 0);
+  $('usModelBody').innerHTML = rows.map(x => {
+    const hasCredit = Number(x.credit_samples || 0) > 0;
+    return '<tr>' +
+      '<td class="mark" aria-hidden="true"></td>' +
+      '<td>' + esc(x.model || '—') + '</td>' +
+      '<td>' + (x.realm === 'global' ? '国际' : '国内') + '</td>' +
+      '<td class="num">' + fmtTok(x.requests) + '</td>' +
+      '<td class="num">' + (x.errors ? '<span style="color:var(--warn)">' + fmtTok(x.errors) + '</span>' : '—') + '</td>' +
+      '<td class="num">' + fmtTok(x.prompt_tokens) + '</td>' +
+      '<td class="num">' + fmtTok(x.completion_tokens) + '</td>' +
+      '<td class="num">' + fmtTok(x.total_tokens) +
+        usMixBar(x.prompt_tokens, x.completion_tokens, x.total_tokens) + '</td>' +
+      '<td class="num">' + fmtHit(x) + '</td>' +
+      '<td class="num">' + (hasCredit ? fmtCredit(x.credits) : '—') + '</td>' +
+      '<td class="num">' + (hasCredit && hours ? fmtCredit(x.credits_per_hour) : '—') + '</td>' +
+      '<td class="num">' + fmtCreditRatio(x.credits_per_1m_tokens, x.credit_samples, x.credit_tokens) + '</td>' +
+      '</tr>';
+  }).join('') || '<tr><td colspan="12" class="empty">所选时间范围内没有请求</td></tr>';
+  // 把分母写出来：「积分 / 小时」是范围内的平均值，范围换了它就变。
+  $('usModelNote').textContent = rows.length + ' 个模型' +
+    (hours ? ' · 积分 / 小时 = 范围内积分 ÷ ' + trimFixed(hours.toFixed(1)) + ' 小时' : '');
+}
+
 /* 积分扣除：按账号 / 按模型两个维度共用一张表（同上，两个 box 合成一个）。 */
 function usCreditHead(dim) {
   return dim === 'model'
@@ -3355,6 +3432,7 @@ function renderUsage(d) {
     (usageData.credit_by_account || []).length + ' 个账号 · ' +
     (usageData.credit_by_model || []).length + ' 个模型倍率分组 · 仅统计与积分同时观测到的 Token';
 
+  renderUsageModels(usageData);
   renderUsageDim();
   renderCreditDim();
   renderUsageChart(usageData.series || []);
@@ -3700,7 +3778,8 @@ async function loadUsage() {
 
 if ($('btnUsage')) $('btnUsage').onclick = loadUsage;
 // 时间范围控件绑定：任何改动（预设切换 / 自定义起止）都重新拉一次用量。
-if ($('usRange')) trangeBind('usRange', loadUsage);
+// 用量页默认看「今天」：打开就是当天各模型的量与积分，要看更长的再切。
+if ($('usRange')) trangeBind('usRange', loadUsage, 'today');
 
 /* ── 积分构成 ─────────────────────────────────────────────────────── */
 // 套餐标签（后端 pool.ClassifyPlan 判定，unknown 不显示）：一眼看出该指望哪个号。

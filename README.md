@@ -347,6 +347,34 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 
 网关**不抓取订阅 URL**：面板进程去 GET 任意外部地址是 SSRF 面（内网探测、云元数据端点），需要有独立的域名白名单与出站审计才安全。把订阅内容（或订阅返回的正文）粘进输入框即可。
 
+## 账号导入网关（注册机推送）
+
+外部注册机注册完 WorkBuddy 账号后，可以把凭据直接推进账号池（协议 `wb-delivery-v1`）。网关收到后落盘（`auths/workbuddy-<uid>.json`）、入池，并返回一份回执；之后的 token 刷新由网关自己负责。
+
+启用：设置环境变量 `WB2A_IMPORT_KEY`（Docker 在 `environment` 里加一行）。**不设就不挂载**，`/ops/*` 一律 404。这把密钥与 `api_key` 分开，只能用来送账号进来；请求头 `Authorization: Bearer <WB2A_IMPORT_KEY>`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/ops/accounts/import` | 导入一份凭据，成功返回回执（HTTP 200） |
+| GET | `/ops/imports/{import_id}` | 取回某次导入的回执；没收到过 → 404。重试前先查它 |
+| GET | `/ops/accounts/{uid}` | 账号当前状态（是否在池、token 过期时刻、池状态），排障用 |
+
+```bash
+curl -s -X POST http://127.0.0.1:7863/ops/accounts/import \
+  -H "Authorization: Bearer $WB2A_IMPORT_KEY" -H "Content-Type: application/json" \
+  -d '{"import_id":"<uuid>","credential_revision":"<对凭据算的哈希>",
+       "credential":{"accessToken":"<JWT>","refreshToken":"…","expiresIn":31536000}}'
+# → {"protocol":"wb-delivery-v1","import_id":"<原样>","credential_revision":"<原样>","uid":"<JWT 的 sub>",
+#    "state":"confirmed","persisted":true,"loaded":true,"confirmed_at":"2026-11-14T09:00:52Z","realm":"intl"}
+```
+
+- **uid** 取 `accessToken`（JWT）payload 的 `sub`；`import_id`、`credential_revision` 原样回传。
+- **国内 / 国际** 按令牌的签发域（`iss`）判：`workbuddy.ai` / `codebuddy.ai` → 国际版（回执 `realm: "intl"`），腾讯国内域 → 国内版（`"cn"`）；令牌里读不出签发域时按国际版 `www.workbuddy.ai` 处理。
+- **幂等**：同一个 `import_id` 重发，返回当时那份回执，不再动账号；同一个 `import_id` 换了凭据 → 409。回执存在 `data/import-receipts.json`（保留最近 5000 条），重启不丢。
+- **同一个 uid 再次导入** 是更新不是新增，并且只在推来的令牌比池里的新（过期时刻更晚）时才覆盖——池里的 refresh token 会被保活轮换，重推一份早先的凭据不会把能用的号换坏。池里那份已被禁用时直接换上并解除禁用。
+- 回执返回后，后台照面板添加账号的口径做一遍：国际版注册激活 + 领试用额度，国内版签到，再查一次余额。这些不占推送方的超时。
+- 非 200 一律表示没导入成功（400 请求不合格 / 401 密钥不对 / 500 落盘失败），可以重试。
+
 ## 额度窗口探针
 
 上游的免费额度窗口按**首次请求**起算。某条「账号 × 模型」的配额打满后，上游 429 会给一个「将在 … 重置」的绝对时刻；到点之后如果没有任何请求进来，新一轮窗口就不会开始，额度一直空转——等下一条真实请求进来，起点才被动落到那一刻，中间那段白扔。
@@ -510,7 +538,7 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **models.dev 形状能力声明** | 上一条之外，`/v1/models` 每条再**追加**一组 models.dev 词表字段，给只认这套词的客户端（magpie 等）读：`modalities`（`input` 按 `supports_images` 给 `["text"]` 或 `["text","image"]`；`output` 对话模型恒 `["text"]`、出图模型 `["image"]`）、`limit`（`context`/`output` 直接搬同一轮的 `context_length`/`max_output_tokens`，缺哪个省哪个，**不拿 1M/131072 兜底**）、`tool_call`、`reasoning`、`reasoning_options`（档位取 `reasoning_supported_efforts` 去掉 `off`；有 `off` 或 `can_disable_thinking` 时补 `{"type":"toggle"}`）。**纯追加**：既有键一个字节都不改（`cn:` 前缀、`object`、`created`、`owned_by` 照旧），无数据源的字段（`cost`/`attachment`/`structured_output`/`knowledge`/`release_date`）一律不写——客户端按「字段在不在」判能力，编造比缺失更糟。另加 `supported_reasoning_levels`（`[{"effort":"low"},…]`）：**这是本组里唯一不属于 models.dev 词表的键**，因为 magpie 解析厂商列表时只认它（`internal/catalog/live.go:704` 的 `liveModel.Levels`），「关闭思考」按其 `EffortRank` 写成 `none` 而不是 `off`，出图与无档位模型整键不写。不认这些键的客户端按 JSON 惯例忽略。面板自己的 `/panel/api/models` 不受影响，仍是网关形状 |
 | **安全加固** | 常量时间密钥比较（`internal/httpauth`）、CSP 与安全响应头、UID 白名单防路径穿越、前端属性转义修复 |
 | **入站请求体上限（OOM 护栏）** | `server.max_payload_bytes`（默认 64 MiB，允许 8–512 MiB）：读体是 `io.ReadAll` 无界的，一次几百 MB 的上传就能把网关连同伴生面板一起 OOM。超限**先排空有限字节再回** `413 payload_too_large`（不排空则 net/http 关连接，客户端只看到 connection reset）；OpenAI / Anthropic 两种入口各回各自形状。上限刻意远高于真实会话（多图长会话实测几 MB 量级），**不做大请求预拦截**——8 MiB 那种紧上限曾因多图长会话被移除 |
-| **11140 风控连坐保护** | 11140 的两种形态都认（英文 `request illegal` / 中文「账号存在异常行为，已被限制使用」与 `unusual activity`；**code + 文案必须同时成立**，否则会把同 code 的模型级限流误判成账号终态）。命中**就地停手、不换号**——原来的「禁用该号 + 立刻换下一个」会让一个请求顺着轮转把整池账号逐个送进风控；同一 15 分钟窗内 ≥2 个不同账号被限制 → 全池暂停派发 `upstream.restriction_hold_seconds`（默认 1800s；0 = 只停手不暂停），期间 `503 account_restricted_hold` + `Retry-After` |
+| **11140 风控连坐保护** | 11140 的两种形态都认（英文 `request illegal` / 中文「账号存在异常行为，已被限制使用」与 `unusual activity`；**code + 文案必须同时成立**，否则会把同 code 的模型级限流误判成账号终态）。命中**就地停手、不换号**——原来的「禁用该号 + 立刻换下一个」会让一个请求顺着轮转把整池账号逐个送进风控；同一 15 分钟窗内 ≥2 个不同账号被限制 → 全池暂停派发 `upstream.restriction_hold_seconds`（默认 1800s；0 = 只停手不暂停），期间 `503 account_restricted_hold` + `Retry-After`。这个上限在面板「配置 → 账号池与流量治理 → 封号潮暂停上限」里可改，保存即生效 |
 | **领养前置修复** | 上游 `travelAdopt` 缺 report 前置导致领养恒失败于 `first_buddy task not completed yet`；本分支修正后实测 +300 到账（3/3 账号） |
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖，见下文） |
 | **零输出守卫** | 上游「收下请求却零输出」（HTTP 200 + `finish_reason=length` + 正文/思考/工具全空，典型成因：输入越过模型**真实**窗口，声明的 `context_length` 被虚报）此前被当成一次成功：客户端拿到空正文，网关零日志零计数，下一次照旧挑同一个号撞同一面墙。现在流式在**写出第一个字节之前**判出来（首帧否决窗口延长到首个**可见输出**帧，role 帧不提交响应头）→ 换号重发一次，客户端完全无痕；非流式在聚合体上判定，同样重发一次。全池都撞则如实回 `502 zero_output_length` + 可行动 hint（缩短输入 / 调大 `max_tokens`），**不罚账号、不冷却**（这是请求形态问题，不是账号健康问题） |

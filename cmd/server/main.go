@@ -462,6 +462,7 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	updateManager := updater.New(appVersion, appRepository, *cfgPath, updateSettingsFrom(cfg))
+	importKey := strings.TrimSpace(os.Getenv("WB2A_IMPORT_KEY"))
 	var pn *panel.Panel
 	pn = panel.New(panel.Config{
 		Pool:       p,
@@ -507,6 +508,9 @@ func main() {
 		},
 		// 积分历史账本（只读展示；写入由上面的余额观察者完成）。
 		CreditHistory: creditHist,
+		// 账号导入网关（/ops/*）：密钥只从环境变量读，不进 config.json；回执与 state 同目录。
+		ImportKey:         importKey,
+		ImportReceiptFile: stateSibling(cfg.StateFile, "import-receipts.json"),
 	})
 	// 面板运行日志全频道按天落盘（logging.panel_log_*）：重启后回填、支持按区间导出。
 	// 装配顺序必须在 log.SetOutput 之前——回填完再把实时输出接上，否则启动期的
@@ -551,6 +555,12 @@ func main() {
 		auditLog = al
 		log.Printf("admin audit: %s", al.Path())
 	}
+	// 账号导入网关：没配 WB2A_IMPORT_KEY 就不挂载（/ops/* 一律 404），不存在「免密导入」。
+	var ops http.Handler
+	if importKey != "" {
+		ops = pn.OpsHandler()
+		log.Printf("[ops] 账号导入网关已启用: POST /ops/accounts/import")
+	}
 	// MCP serverInfo.version 与面板 /status 用同一个版本串（本地构建是 dev）。
 	server.BuildVersion = appVersion
 	gw = server.NewHandler(server.Config{
@@ -562,6 +572,7 @@ func main() {
 		RedisMode:    redisMode,
 		SoftCooldown: cfg.SoftRateDur,
 		Panel:        pn,
+		Ops:          ops,
 		Live:         live,
 		Usage:        rec,
 		RequestLog:   requestLog,
@@ -591,7 +602,8 @@ func main() {
 		BudgetLimit:      cfg.Budget.DailyCreditLimit,
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
 		CacheLowRate:     cfg.Budget.CacheLowRate,
-		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
+		// 入站请求体 OOM 护栏（只在启动时读，改完需重启）+ 11140 连坐暂停（启动值，
+		// 面板保存后经 saveConfig 热改）。
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
 		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
@@ -1050,6 +1062,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if gw != nil {
 		gw.SetBudgetLimit(newCfg.Budget.DailyCreditLimit)
 		gw.SetBudgetGuards(newCfg.Budget.BurstCreditLimit, newCfg.Budget.CacheLowRate)
+		// 封号潮暂停上限热生效（0 = 关闭暂停，正在生效的那一轮随之放行）。
+		gw.SetRestrictionHold(time.Duration(newCfg.Upstream.RestrictionHoldSeconds) * time.Second)
 	}
 
 	return restartRequiredFields(baseline, newCfg), nil

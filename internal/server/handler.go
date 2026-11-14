@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -52,6 +53,10 @@ type Config struct {
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
 	Panel http.Handler
+
+	// Ops 账号导入网关 handler（可选；nil = 不挂载）。挂载在 /ops/ 前缀下，
+	// 自带单独的导入密钥鉴权（不是 api_key），主路由只做转发。
+	Ops http.Handler
 
 	// Live 运行期可变配置（面板在线改 api_key / soft_rate / 脱敏开关时立即生效）。
 	// nil 时回退静态字段（测试与裸用场景）。
@@ -138,7 +143,8 @@ type Config struct {
 	// 只挡「大到能把进程读死」的上传，不做大请求预拦截（见 bodylimit.go）。启动时读取。
 	MaxPayloadBytes int64
 	// RestrictionHold 11140 风控连坐的全池暂停时长（upstream.restriction_hold_seconds，
-	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。启动时读取。
+	// 默认 1800s；0 = 只保留「命中即停手」）。见 restrict.go。这里是启动值，面板保存后
+	// 经 SetRestrictionHold 热改。
 	RestrictionHold time.Duration
 }
 
@@ -264,6 +270,8 @@ type Handler struct {
 	threeDLedger *threeDTaskStore
 	threeDProbe  taskProber
 	budget       *dailyBudget
+	// restrictHold 连坐暂停的上限（纳秒）：启动取 cfg.RestrictionHold，之后由 SetRestrictionHold 热改。
+	restrictHold atomic.Int64
 }
 
 // NewHandler 构建 handler。
@@ -291,6 +299,7 @@ func NewHandler(cfg Config) *Handler {
 		budget:       newDailyBudget(cfg.BudgetLimit),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
+	h.restrictHold.Store(int64(cfg.RestrictionHold))
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	// Codex 客户端在 supports_websockets/prefer_websockets 时先探 GET /v1/responses 升级 WS。
@@ -338,6 +347,9 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.Panel != nil {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
+	}
+	if cfg.Ops != nil {
+		h.mux.Handle("/ops/", cfg.Ops)
 	}
 	if cfg.AdminEnabled {
 		h.mux.HandleFunc("POST /admin/tasks/{name}/run",
@@ -1131,7 +1143,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
-	if d := h.restrict.remaining(realm); d > 0 {
+	// 暂停被配置关掉（hold <= 0）时不拦：正在生效的那一轮暂停随之放行。
+	if d := h.restrict.remaining(realm); d > 0 && h.RestrictionHold() > 0 {
 		secs := int(d.Seconds() + 0.999)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",

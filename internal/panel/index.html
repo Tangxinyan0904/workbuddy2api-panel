@@ -867,6 +867,12 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
    内距，就会比下面账号池的「账号」列（3px 色条 + 11px 内距 = 14px）左移 3px，
    两张表叠在同一页时左边缘对不齐。这里把首列补到 14px。 */
 .acc.exp th:first-child, .acc.exp td:first-child { padding-left: 14px; }
+/* 账号池概况表：非零才上色，0 一律淡化——扫一眼只看到有事的格子。合计行加粗。 */
+.acc.pool-sum { min-width: 600px; }
+.acc.pool-sum th:first-child, .acc.pool-sum td:first-child { padding-left: 14px; }
+.acc.pool-sum td.good { color: var(--ok); } .acc.pool-sum td.warn { color: var(--warn); } .acc.pool-sum td.bad { color: var(--bad); }
+.acc.pool-sum td.zero { color: var(--ink-3); }
+.acc.pool-sum tr.all td { font-weight: 600; }
 /* 「最近到期」列的排版：旧版把「日期 / 随后 N 批 / 7 天内合计」插成同字号同颜色的
    三行 .note，三行权重一样，主次不分。这里只调这一格的排版，列结构原样保留：
      第一行 = 日期（加大加粗、等宽数字）+「（明天到期）」+「7 天内合计 N」，
@@ -967,14 +973,25 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 账号池 -->
     <section class="view" id="view-accounts">
-      <div class="stats">
-        <div class="stat"><div class="v" id="sTotal">-</div><div class="k">账号总数</div></div>
-        <div class="stat good"><div class="v" id="sHealthy">-</div><div class="k">可用</div></div>
-        <div class="stat warn"><div class="v" id="sCooling">-</div><div class="k">冷却中</div></div>
-        <div class="stat warn"><div class="v" id="sPaused">-</div><div class="k">已暂停选号</div></div>
-        <div class="stat bad"><div class="v" id="sDisabled">-</div><div class="k">已禁用</div></div>
-        <div class="stat"><div class="v" id="sCredits">-</div><div class="k">积分剩余 / 总额</div></div>
-        <div class="stat"><div class="v" id="sSticky">-</div><div class="k">粘性会话</div></div>
+      <!-- 账号池概况：国内 / 国际分行，各状态的账号数与积分合计。每个账号只进一列，
+           归哪一列与下方账号表那一行的状态标签同一判定（见 app.js accBucket），
+           所以这里的数字和表里数出来的对得上。 -->
+      <div class="box">
+        <header>
+          <h3>账号池概况 <span class="hint">国内 / 国际分开 · 每个账号只计入一列</span></h3>
+          <span class="grow"></span>
+          <span class="note">粘性会话 <span id="sSticky">-</span></span>
+        </header>
+        <div class="tbl-wrap">
+        <table class="acc pool-sum">
+          <thead><tr>
+            <th>域</th><th class="num">账号数</th><th class="num">可用</th><th class="num">保留积分</th>
+            <th class="num">冷却中</th><th class="num">疑似失效</th><th class="num">已暂停选号</th><th class="num">已禁用</th>
+            <th class="num">积分剩余 / 总额</th>
+          </tr></thead>
+          <tbody id="sumBody"></tbody>
+        </table>
+        </div>
       </div>
 
       <!-- 到期提醒：数据取 /overview 的 credits_expiry_buckets（签到与余额后台刷新
@@ -1333,6 +1350,28 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
       </div>
 
+      <!-- 模型用量：每个模型（国内 / 国际分开）在所选时间范围内的用量、缓存命中率与积分消耗。
+           时间范围跟随上面「用量总览」的选择器（默认今天）。 -->
+      <div class="box">
+        <header>
+          <h3>模型用量</h3>
+          <span class="grow"></span>
+          <span class="note" id="usModelNote">—</span>
+        </header>
+        <div class="tbl-wrap">
+          <table class="acc zebra">
+            <thead><tr>
+              <th class="mark" aria-hidden="true"></th><th>模型</th><th>域</th>
+              <th class="num">请求</th><th class="num">失败</th>
+              <th class="num">Prompt</th><th class="num">Completion</th><th class="num">合计</th>
+              <th class="num">缓存命中率</th>
+              <th class="num">积分</th><th class="num">积分 / 小时</th><th class="num">积分 / 1M Token</th>
+            </tr></thead>
+            <tbody id="usModelBody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="box">
         <header><h3>积分与 token 按小时</h3><span class="grow"></span>
           <span class="note">积分取上游 usage.credit（没观测到的请求不计）；兑换率 = token ÷ 积分</span></header>
@@ -1637,6 +1676,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">保留积分</span>
                 <input name="reserve_credits" type="number" min="0" placeholder="10">
                 <span class="hint">余额低于该值的账号停止接单（0 = 关闭，缺省 10）</span></label>
+              <label class="fld"><span class="lb">封号潮暂停上限（秒）</span>
+                <input name="restriction_hold_seconds" type="number" min="0" placeholder="1800">
+                <span class="hint">同一域 15 分钟内被上游判「账号异常」（11140）的账号达到可用号数的 1/10（至少 2 个）时，暂停该域派发：首次 30 秒，连续触发翻倍，最长 10 分钟且不超过此值。0 = 不暂停；被判异常的账号照旧禁用、不换号重试。点「保存配置」后立即生效，无需重启</span></label>
             </div>
             <div class="switch"><span class="lb">快过期积分优先</span>
               <input type="checkbox" name="prefer_expiring"></div>

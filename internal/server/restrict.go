@@ -153,9 +153,16 @@ func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body s
 	if kind != upstream.ErrAccountFault || !upstream.IsAccountRestriction(body) {
 		return false
 	}
-	h.restrict.note(acct.Realm(), acct.UID, h.cfg.RestrictionHold, h.realmHealthy(acct.Realm()))
+	h.restrict.note(acct.Realm(), acct.UID, h.RestrictionHold(), h.realmHealthy(acct.Realm()))
 	return true
 }
+
+// SetRestrictionHold 热改连坐暂停的上限（upstream.restriction_hold_seconds，面板保存后调用）。
+// <= 0 关掉暂停：之后不再触发，正在生效的那一轮也立刻放行；「命中即停手」不受影响。
+func (h *Handler) SetRestrictionHold(d time.Duration) { h.restrictHold.Store(int64(d)) }
+
+// RestrictionHold 当前生效的连坐暂停上限。
+func (h *Handler) RestrictionHold() time.Duration { return time.Duration(h.restrictHold.Load()) }
 
 // realmHealthy 本域可用号数，供连坐阈值缩放；拿不到（未配池子）返回 0 = 用固定下限。
 func (h *Handler) realmHealthy(realm string) int {

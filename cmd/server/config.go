@@ -312,7 +312,7 @@ type Config struct {
 		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
 		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
 		// 内出现 2 个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
-		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
+		// 0 = 关掉全池暂停，只保留「命中即停手」。面板保存后热生效。
 		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
 	} `json:"upstream"`
 

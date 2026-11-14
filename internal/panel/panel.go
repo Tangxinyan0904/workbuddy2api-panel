@@ -91,6 +91,11 @@ type Config struct {
 	// 面板据它在限流提示里标注「已路由至 X」—— 否则用户看到「v4.1 限流」
 	// 会以为服务断了，实际请求已被自动改道到等价模型继续服务。
 	ModelFallback func() map[string]string
+
+	// ImportKey 账号导入网关（/ops/*，见 opsimport.go）的 Bearer 密钥，与 APIKey 分开。
+	// 空 = 网关不启用。ImportReceiptFile 是导入回执的落盘位置（空 = 只留在内存）。
+	ImportKey         string
+	ImportReceiptFile string
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -165,6 +170,9 @@ type Panel struct {
 	// campaignCacheMu/campaignCache 活动进度查询的短时缓存（campaign.go）。
 	campaignCacheMu sync.Mutex
 	campaignCache   campaignCacheEntry
+
+	// ops 账号导入网关的运行态（opsimport.go）。
+	ops opsState
 }
 
 // SetGrowthConcurrency 设置排程轮次的账号间并发（1-4；<=0 视为默认 1）。面板保存配置时热改。

@@ -138,3 +138,40 @@ func TestChatStopsRotationOnRestrictedAccount(t *testing.T) {
 		}
 	}
 }
+
+// 暂停上限可以热改（面板保存后调 SetRestrictionHold）：关掉（0）之后不再触发新的暂停，
+// 正在生效的那一轮也立刻放行；「命中即停手、禁用该号」不受开关影响。
+//
+// 变异判据：去掉 chatCompletions 闸门里的 RestrictionHold() > 0，关掉之后的那个请求仍被
+// 503 挡住（calls 停在 2）。
+func TestRestrictionHoldHotOff(t *testing.T) {
+	calls := 0
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		calls++
+		return 403, restrictBody, false
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "h1", AccessToken: "at-h1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "h2", AccessToken: "at-h2", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "h3", AccessToken: "at-h3", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "h4", AccessToken: "at-h4", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, RestrictionHold: 30 * time.Minute, MaxRotate: 3})
+	postChatModel(h, "glm-5.2")
+	postChatModel(h, "glm-5.2")
+	if rec := postChatModel(h, "glm-5.2"); calls != 2 || !strings.Contains(rec.Body.String(), "account_restricted_hold") {
+		t.Fatalf("前置：两个号被限制后该域应处于暂停, calls=%d body=%s", calls, rec.Body)
+	}
+
+	h.SetRestrictionHold(0)
+	if rec := postChatModel(h, "glm-5.2"); calls != 3 || strings.Contains(rec.Body.String(), "account_restricted_hold") {
+		t.Fatalf("关掉暂停后应立刻放行到上游, calls=%d body=%s", calls, rec.Body)
+	}
+	postChatModel(h, "glm-5.2")
+	if calls != 4 {
+		t.Fatalf("关掉后再多的号被限制也不该暂停, calls=%d", calls)
+	}
+	if _, _, _, n, _ := p.CountsDetailed(); n != 4 {
+		t.Fatalf("开关不影响「命中即禁用」: disabled=%d want 4", n)
+	}
+}

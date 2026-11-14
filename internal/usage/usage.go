@@ -513,6 +513,19 @@ func (a *creditAcc) finish() CreditAgg {
 	return out
 }
 
+// ModelUsage 「域 + 模型」一行：用量、缓存与积分放在一起（面板「模型用量」表）。
+//
+// 与 ByModel 的区别：ByModel 按原始模型名聚合，cn / global 的同名模型会并成一行；
+// 这里按域分开，模型名去掉域前缀（同 CreditByModel 的行键，但不再按倍率细分）。
+type ModelUsage struct {
+	Realm string `json:"realm"`
+	Model string `json:"model"`
+	Agg
+	// CreditsPerHour 窗口内平均每小时扣的积分 = Credits ÷ Snapshot.WindowHours。
+	// 没有积分样本或窗口时长未知时为 0（没观测到 ≠ 没消耗，前端显示 —）。
+	CreditsPerHour float64 `json:"credits_per_hour"`
+}
+
 // Snapshot 面板一次拉取的全部用量视图数据。
 type Snapshot struct {
 	Totals          Agg         `json:"totals"`
@@ -525,6 +538,8 @@ type Snapshot struct {
 	Buckets         int         `json:"buckets"`
 	FileBytes       int64       `json:"file_bytes"`
 	Since           string      `json:"since,omitempty"`
+	// ByRealmModel 按「域 + 模型」聚合的用量 / 缓存 / 积分行（面板「模型用量」表）。
+	ByRealmModel []ModelUsage `json:"by_realm_model"`
 	// LastError/FailedFlushes 落盘健康观测：失败计数与最近一次错误（面板可显示
 	// 「用量文件已 N 轮没写成功」）；零值省略，健康时不出现。
 	LastError     string `json:"last_error,omitempty"`
@@ -534,7 +549,29 @@ type Snapshot struct {
 	// 空串 = 该侧不设界（全部历史 / 到今天为止）。
 	WindowFrom string `json:"window_from,omitempty"`
 	WindowTo   string `json:"window_to,omitempty"`
-	Generated  string `json:"generated"`
+	// WindowHours 所选窗口实际覆盖的时长（小时），是「积分 / 小时」的分母，见 windowHours。
+	// 没有任何数据时为 0。
+	WindowHours float64 `json:"window_hours,omitempty"`
+	Generated   string  `json:"generated"`
+}
+
+// windowHours 窗口实际覆盖的时长（小时）。起点取窗口起点与数据起点中较晚的一个：
+// 刚部署两小时就选「近 7 天」，按 168 小时摊会把消耗速率低估近百倍。终点取窗口终点
+// 与此刻中较早的一个（「今天」只算到现在）。不足 1 小时按 1 小时算，免得零点刚过
+// 的几分钟把速率放大几十倍。没有可用起点（全部历史且无数据）返回 0。
+func windowHours(from, to, dataStart, now time.Time) float64 {
+	start := from
+	if start.IsZero() || dataStart.After(start) {
+		start = dataStart
+	}
+	end := now
+	if !to.IsZero() && to.Before(now) {
+		end = to
+	}
+	if start.IsZero() || !end.After(start) {
+		return 0
+	}
+	return max(1, end.Sub(start).Hours())
 }
 
 // Window 用量统计窗口。三种口径按优先级解析（见 bounds）：
@@ -624,6 +661,7 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	acctAgg := map[string]*aggAcc{}
 	acctRealm := map[string]string{}
 	modelAgg := map[string]*aggAcc{}
+	realmModelAgg := map[[2]string]*aggAcc{} // [域, 去前缀的模型名]
 	hourSeries := map[string]*aggAcc{}
 	daySeries := map[string]*aggAcc{}
 	creditAcctAgg := map[string]*creditAcc{}
@@ -674,6 +712,12 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 			modelAgg[b.Model] = &aggAcc{}
 		}
 		modelAgg[b.Model].add(b)
+
+		rm := [2]string{b.Realm, canonicalUsageModel(b.Model)}
+		if realmModelAgg[rm] == nil {
+			realmModelAgg[rm] = &aggAcc{}
+		}
+		realmModelAgg[rm].add(b)
 
 		if strings.HasPrefix(b.Scope, "h:") {
 			scope := strings.TrimPrefix(b.Scope, "h:")
@@ -744,6 +788,30 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	for i := range snap.ByAccount {
 		snap.ByAccount[i].Realm = acctRealm[snap.ByAccount[i].Key]
 	}
+
+	dataStart, _ := bucketTime(since) // since 为空（无数据）时解析失败，留零值
+	snap.WindowHours = windowHours(from, to, dataStart, time.Now())
+	for rm, acc := range realmModelAgg {
+		row := ModelUsage{Realm: rm[0], Model: rm[1], Agg: acc.finish()}
+		if row.CreditSamples > 0 && snap.WindowHours > 0 {
+			row.CreditsPerHour = row.Credits / snap.WindowHours
+		}
+		snap.ByRealmModel = append(snap.ByRealmModel, row)
+	}
+	// 同 keyed()：按总量降序，同量按请求数、再按域 + 模型名，输出稳定。
+	sort.Slice(snap.ByRealmModel, func(i, j int) bool {
+		a, b := snap.ByRealmModel[i], snap.ByRealmModel[j]
+		if a.TotalTokens != b.TotalTokens {
+			return a.TotalTokens > b.TotalTokens
+		}
+		if a.Requests != b.Requests {
+			return a.Requests > b.Requests
+		}
+		if a.Realm != b.Realm {
+			return a.Realm < b.Realm
+		}
+		return a.Model < b.Model
+	})
 
 	// 日点（升序）+ 小时点（升序）拼成一条连续时序。
 	dayKeys := make([]string, 0, len(daySeries))
