@@ -22,7 +22,7 @@ func TestModelUsageSplitsByRealm(t *testing.T) {
 	add("global", "m1", 300, 50, 150, 150, 4)
 	add("global", "global:m1", 300, 50, 150, 150, 4) // 带域前缀：与上一条同一行
 	add("global", "m2", 10, 5, 0, 10, 0)             // 限免：有积分样本，扣 0
-	r.Add(now, "cn", "u-cn", "m3", Delta{}, false)     // 失败且没有任何用量 / 积分样本
+	r.Add(now, "cn", "u-cn", "m3", Delta{}, false)   // 失败且没有任何用量 / 积分样本
 
 	rows := r.SnapshotWindow(Window{}, nil, nil).ByRealmModel
 	type key struct{ realm, model string }

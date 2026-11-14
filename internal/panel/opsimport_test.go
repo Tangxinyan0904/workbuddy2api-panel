@@ -203,13 +203,13 @@ func TestOpsImportRejectsBadRequests(t *testing.T) {
 	e := newOpsEnv(t, t.TempDir())
 	good := opsJWT(map[string]any{"sub": "u1"})
 	for name, body := range map[string]string{
-		"不是 JSON":            `{`,
-		"缺 import_id":        opsBody("", "r1", good, "rt"),
-		"缺 revision":         opsBody("i1", "", good, "rt"),
-		"缺 accessToken":      opsBody("i1", "r1", "", "rt"),
-		"缺 refreshToken":     opsBody("i1", "r1", good, ""),
-		"令牌不是 JWT":           opsBody("i1", "r1", "not-a-jwt", "rt"),
-		"令牌没有 sub":           opsBody("i1", "r1", opsJWT(map[string]any{"iss": "x"}), "rt"),
+		"不是 JSON":        `{`,
+		"缺 import_id":    opsBody("", "r1", good, "rt"),
+		"缺 revision":     opsBody("i1", "", good, "rt"),
+		"缺 accessToken":  opsBody("i1", "r1", "", "rt"),
+		"缺 refreshToken": opsBody("i1", "r1", good, ""),
+		"令牌不是 JWT":       opsBody("i1", "r1", "not-a-jwt", "rt"),
+		"令牌没有 sub":       opsBody("i1", "r1", opsJWT(map[string]any{"iss": "x"}), "rt"),
 		"sub 带路径字符（防穿越）": opsBody("i1", "r1", opsJWT(map[string]any{"sub": "../../evil"}), "rt"),
 	} {
 		if rec := e.do("POST", "/ops/accounts/import", opsTestKey, body); rec.Code != http.StatusBadRequest {
@@ -311,5 +311,57 @@ func TestOpsImportRealmFromIssuer(t *testing.T) {
 	}
 	if a := e.pool.AuthByUID("cn1"); a == nil || a.Realm() != "cn" {
 		t.Errorf("国内签发域的账号应进国内池")
+	}
+}
+
+// GET /ops/pool：推送方查账号池此刻的可用情况——国内 / 国际 / 全池各有多少号、多少可用、
+// 剩余多少积分。数字与面板首页的概况是同一份统计；域名用对端口径（cn / intl）。
+func TestOpsPoolStatus(t *testing.T) {
+	e := newOpsEnv(t, t.TempDir())
+	cnISS := "https://copilot.tencent.com/auth/realms/copilot"
+	for i, claims := range []map[string]any{
+		{"sub": "g1"}, {"sub": "g2"}, {"sub": "g3"},
+		{"sub": "c1", "iss": cnISS}, {"sub": "c2", "iss": cnISS},
+	} {
+		id := string(rune('a' + i))
+		decodeReceipt(t, e.do("POST", "/ops/accounts/import", opsTestKey, opsBody("imp-"+id, "rev-"+id, opsJWT(claims), "rt")))
+	}
+	e.panel.ops.wg.Wait()
+	// 余额与状态：g1 可用 300/500，g2 可用 100/500，g3 禁用 50/500；c1 可用 80/100，c2 暂停 20/100。
+	for uid, c := range map[string][2]int64{"g1": {300, 500}, "g2": {100, 500}, "g3": {50, 500}, "c1": {80, 100}, "c2": {20, 100}} {
+		e.pool.ReenableIfCredits(uid, c[0], c[1])
+	}
+	e.pool.Disable("g3", "test")
+	e.pool.Pause("c2")
+
+	rec := e.do("GET", "/ops/pool", opsTestKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Protocol    string       `json:"protocol"`
+		GeneratedAt string       `json:"generated_at"`
+		CN          realmSummary `json:"cn"`
+		Intl        realmSummary `json:"intl"`
+		All         realmSummary `json:"all"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("%v body=%s", err, rec.Body)
+	}
+	if _, err := time.Parse(time.RFC3339, got.GeneratedAt); err != nil || got.Protocol != "wb-delivery-v1" {
+		t.Errorf("protocol=%q generated_at=%q", got.Protocol, got.GeneratedAt)
+	}
+	wantIntl := realmSummary{Total: 3, Available: 2, Disabled: 1, Credits: 450, CreditsTotal: 1500, AvailableCredits: 400}
+	wantCN := realmSummary{Total: 2, Available: 1, Paused: 1, Credits: 100, CreditsTotal: 200, AvailableCredits: 80}
+	wantAll := realmSummary{Total: 5, Available: 3, Paused: 1, Disabled: 1, Credits: 550, CreditsTotal: 1700, AvailableCredits: 480}
+	if got.Intl != wantIntl || got.CN != wantCN || got.All != wantAll {
+		t.Errorf("GET /ops/pool 不符\n intl %+v want %+v\n   cn %+v want %+v\n  all %+v want %+v", got.Intl, wantIntl, got.CN, wantCN, got.All, wantAll)
+	}
+
+	// 与导入同一把密钥：不带 / 带错 / 带面板 api_key 都是 401。
+	for _, key := range []string{"", "wrong", "panel-key"} {
+		if rec := e.do("GET", "/ops/pool", key, ""); rec.Code != http.StatusUnauthorized {
+			t.Errorf("key=%q: code=%d want 401", key, rec.Code)
+		}
 	}
 }

@@ -543,47 +543,21 @@ function syncGroupFilter() {
   sel.value = accGroupFilter;
 }
 
-// accBucket 账号在「账号池概况」里归哪一列。判定顺序与 renderAccounts 行内的状态标签
-// 逐条对应（禁用 > 暂停 > 冷却 > 保留积分 > 疑似失效 > 可用）：一个账号只进一列，
-// 概况的数字才和下面表格里数出来的一致。改行内标签的判定时这里要跟着改。
-function accBucket(s, now) {
-  if (s.disabled) return 'disabled';
-  if (s.paused) return 'paused';
-  if ((s.cool_remaining_sec || 0) > 0 || new Date(s.breaker_until || 0) > now || new Date(s.degrade_until || 0) > now) return 'cooling';
-  if (s.reserve_blocked) return 'reserve';
-  if (s.session_dead_fails > 0) return 'suspect';
-  return 'ok';
-}
-
-// poolSummary 按域（国内 / 国际）与全池汇总账号数、各状态账号数与积分。
-// 域的口径同账号表的分类标签：realm === 'global' 是国际版，其余都算国内版。
-function poolSummary(accounts, now) {
-  const blank = () => ({ total: 0, ok: 0, reserve: 0, cooling: 0, suspect: 0, paused: 0, disabled: 0, credits: 0, creditsTotal: 0 });
-  const sum = { cn: blank(), global: blank(), all: blank() };
-  for (const s of accounts || []) {
-    const b = accBucket(s, now);
-    for (const r of [s.realm === 'global' ? sum.global : sum.cn, sum.all]) {
-      r.total++;
-      r[b]++;
-      // 企业版不限量（credits_total === -1）没有可相加的额度，不进积分合计。
-      if (s.credits_total !== -1) {
-        r.credits += s.credits || 0;
-        r.creditsTotal += Math.max(0, s.credits_total || 0);
-      }
-    }
-  }
-  return sum;
-}
-
+// renderPoolSummary 「账号池概况」表：国内版 / 国际版 / 合计三行。数字由后端算好
+// （overview 的 pool_summary，与导入网关的 GET /ops/pool 是同一份统计），这里只画。
 function renderPoolSummary(d) {
-  const sum = poolSummary(d.accounts, Date.now());
+  const sum = d.pool_summary || {};
+  const num = v => Number(v || 0);
   // 0 一律淡化、非零才按语义上色：扫一眼只看到有事的格子。
-  const cell = (n, tone) => '<td class="num ' + (n ? tone : 'zero') + '">' + n + '</td>';
-  const row = (name, r, cls) => '<tr' + (cls ? ' class="' + cls + '"' : '') + '><td>' + name + '</td>' +
-    '<td class="num">' + r.total + '</td>' +
-    cell(r.ok, 'good') + cell(r.reserve, 'warn') + cell(r.cooling, 'warn') +
-    cell(r.suspect, 'warn') + cell(r.paused, 'warn') + cell(r.disabled, 'bad') +
-    '<td class="num">' + (r.creditsTotal > 0 ? r.credits + ' / ' + r.creditsTotal : r.credits) + '</td></tr>';
+  const cell = (v, tone) => '<td class="num ' + (num(v) ? tone : 'zero') + '">' + num(v) + '</td>';
+  const row = (name, r, cls) => {
+    r = r || {};
+    return '<tr' + (cls ? ' class="' + cls + '"' : '') + '><td>' + name + '</td>' +
+      '<td class="num">' + num(r.total) + '</td>' +
+      cell(r.available, 'good') + cell(r.reserve, 'warn') + cell(r.cooling, 'warn') +
+      cell(r.suspect, 'warn') + cell(r.paused, 'warn') + cell(r.disabled, 'bad') +
+      '<td class="num">' + (num(r.credits_total) > 0 ? num(r.credits) + ' / ' + num(r.credits_total) : num(r.credits)) + '</td></tr>';
+  };
   setHTML($('sumBody'), row('国内版', sum.cn) + row('国际版', sum.global) + row('合计', sum.all, 'all'));
 }
 
@@ -1002,7 +976,7 @@ async function loadOverview(quiet) {
       renderAccounts(d.accounts || []);
       renderModelLocks(d.model_locks);
     }
-    // 概况每轮都重算：熔断 / 降权到期是按浏览器时钟判的，载荷没变也可能换列。
+    // 概况每轮都画：账号从冷却里出来时账号表的载荷指纹未必变，但概况的计数会变。
     renderPoolSummary(d);
     // 到期提醒随首页统计一起刷新：只用响应里已有的最早到期快照，零上游请求。
     renderExpirySnapshot(d);

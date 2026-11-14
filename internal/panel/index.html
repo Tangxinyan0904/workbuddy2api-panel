@@ -974,8 +974,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     <!-- 账号池 -->
     <section class="view" id="view-accounts">
       <!-- 账号池概况：国内 / 国际分行，各状态的账号数与积分合计。每个账号只进一列，
-           归哪一列与下方账号表那一行的状态标签同一判定（见 app.js accBucket），
-           所以这里的数字和表里数出来的对得上。 -->
+           归哪一列与下方账号表那一行的状态标签同一判定（后端 summarizePool，
+           见 poolsummary.go），所以这里的数字和表里数出来的对得上。 -->
       <div class="box">
         <header>
           <h3>账号池概况 <span class="hint">国内 / 国际分开 · 每个账号只计入一列</span></h3>
@@ -994,40 +994,23 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
       </div>
 
-      <!-- 到期提醒：数据取 /overview 的 credits_expiry_buckets（签到与余额后台刷新
-           按自然日聚合后写入 state.json），打开页面零上游请求。同日多个包合并为一行，
-           后续批次在日期下方列出；完整逐包明细在「积分构成」页。 -->
+      <!-- 模型锁池：账号池回答「哪些号不能用」，这张表回答「哪些模型不能用、还要锁多久」。
+           数据来自 /panel/api/overview 的 model_locks（与 /status 同源，无锁时为 null）。 -->
       <div class="box">
         <header>
-          <h3>积分到期提醒 <span class="hint">按自然日聚合 · 日均需耗 = 该日到期积分 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO）</span></h3>
+          <h3>模型锁池 <span class="hint">哪些模型不能用、还要锁多久</span></h3>
           <span class="grow"></span>
-          <span class="note" id="expNote"></span>
+          <span class="note" id="mlNote"></span>
         </header>
         <div class="tbl-wrap">
-        <table class="acc exp">
+        <table class="acc">
           <thead><tr>
-            <th>账号</th><th>最近到期</th><th class="num">距到期</th>
-            <th class="num">该日到期</th><th class="num">日均需耗</th>
+            <th>模型</th><th>域</th><th>状态</th><th>可选 / 总数</th>
+            <th>锁定账号</th><th>最早解锁</th><th>全池解锁</th><th>原因</th>
           </tr></thead>
-          <tbody id="expBody"></tbody>
+          <tbody id="mlBody"></tbody>
         </table>
         </div>
-        <!-- 跨账号合计（issue #102）：同一份快照按自然日累加「该日到期」，
-             一行一个到期日；只合计到期量，日均需耗跨号相加没有意义故不列。
-             混域时按 cn/global 分行——两域积分不同源。
-             默认收起：跟上面那张按账号的表叠在一起太吵，需要看总量时再展开。 -->
-        <details class="exp-total">
-          <summary>跨账号合计 · 按到期日<span class="note" id="expTotalNote"></span></summary>
-          <div class="tbl-wrap">
-          <table class="acc">
-            <thead><tr>
-              <th>到期日</th><th class="num">距到期</th>
-              <th class="num">该日到期</th><th class="num">账号数</th>
-            </tr></thead>
-            <tbody id="expTotalBody"></tbody>
-          </table>
-          </div>
-        </details>
       </div>
 
       <div class="box">
@@ -1066,23 +1049,40 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
       </div>
 
-      <!-- 模型锁池：账号池回答「哪些号不能用」，这张表回答「哪些模型不能用、还要锁多久」。
-           数据来自 /panel/api/overview 的 model_locks（与 /status 同源，无锁时为 null）。 -->
+      <!-- 到期提醒：数据取 /overview 的 credits_expiry_buckets（签到与余额后台刷新
+           按自然日聚合后写入 state.json），打开页面零上游请求。同日多个包合并为一行，
+           后续批次在日期下方列出；完整逐包明细在「积分构成」页。 -->
       <div class="box">
         <header>
-          <h3>模型锁池 <span class="hint">哪些模型不能用、还要锁多久</span></h3>
+          <h3>积分到期提醒 <span class="hint">按自然日聚合 · 日均需耗 = 该日到期积分 ÷ 距到期天数 · 上游按失效时刻先后自动优先扣减（FEFO）</span></h3>
           <span class="grow"></span>
-          <span class="note" id="mlNote"></span>
+          <span class="note" id="expNote"></span>
         </header>
         <div class="tbl-wrap">
-        <table class="acc">
+        <table class="acc exp">
           <thead><tr>
-            <th>模型</th><th>域</th><th>状态</th><th>可选 / 总数</th>
-            <th>锁定账号</th><th>最早解锁</th><th>全池解锁</th><th>原因</th>
+            <th>账号</th><th>最近到期</th><th class="num">距到期</th>
+            <th class="num">该日到期</th><th class="num">日均需耗</th>
           </tr></thead>
-          <tbody id="mlBody"></tbody>
+          <tbody id="expBody"></tbody>
         </table>
         </div>
+        <!-- 跨账号合计（issue #102）：同一份快照按自然日累加「该日到期」，
+             一行一个到期日；只合计到期量，日均需耗跨号相加没有意义故不列。
+             混域时按 cn/global 分行——两域积分不同源。
+             默认收起：跟上面那张按账号的表叠在一起太吵，需要看总量时再展开。 -->
+        <details class="exp-total">
+          <summary>跨账号合计 · 按到期日<span class="note" id="expTotalNote"></span></summary>
+          <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr>
+              <th>到期日</th><th class="num">距到期</th>
+              <th class="num">该日到期</th><th class="num">账号数</th>
+            </tr></thead>
+            <tbody id="expTotalBody"></tbody>
+          </table>
+          </div>
+        </details>
       </div>
     </section>
 

@@ -4,6 +4,7 @@
 //	POST /ops/accounts/import      导入一份凭据
 //	GET  /ops/imports/{import_id}  取回某次导入的回执（对端重试前先查，避免重复导入）
 //	GET  /ops/accounts/{uid}       账号当前状态（排障用）
+//	GET  /ops/pool                 账号池可用情况（国内 / 国际各多少可用、剩余积分）
 //
 // 鉴权用单独的导入密钥（环境变量 WB2A_IMPORT_KEY），不复用面板 api_key：推送方只该有
 // 「送账号进来」这一项权限。没配密钥时 main 不挂载这组接口。
@@ -81,6 +82,7 @@ func (p *Panel) OpsHandler() http.Handler {
 	mux.HandleFunc("POST /ops/accounts/import", p.opsImport)
 	mux.HandleFunc("GET /ops/imports/{import_id}", p.opsImportReceipt)
 	mux.HandleFunc("GET /ops/accounts/{uid}", p.opsAccount)
+	mux.HandleFunc("GET /ops/pool", p.opsPool)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 密钥为空不能当「免鉴权」（VerifyBearer 对空 key 恒放行）：这组接口收的是账号凭据。
 		if p.cfg.ImportKey == "" {
@@ -263,6 +265,21 @@ func (p *Panel) opsAccount(w http.ResponseWriter, r *http.Request) {
 		out["token_expires_at"] = time.Unix(exp, 0).UTC().Format(time.RFC3339)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// opsPool 账号池此刻的可用情况：国内（cn）/ 国际（intl）/ 全池（all）各有多少号、多少
+// 可用、剩余多少积分。推送方据此判断要不要补号。数字与面板首页「账号池概况」是同一份
+// 统计（summarizePool），域名用对端的口径（同回执的 realm：cn / intl）。
+func (p *Panel) opsPool(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	s := summarizePool(p.cfg.Pool.List(), now)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"protocol":     opsProtocol,
+		"generated_at": now.UTC().Format(time.RFC3339),
+		"cn":           s.CN,
+		"intl":         s.Global,
+		"all":          s.All,
+	})
 }
 
 // opsLoadLocked 首次用到时从文件载入回执。读不出来就从空开始并打 WARN：回执只是重试的

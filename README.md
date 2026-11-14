@@ -358,6 +358,7 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 | POST | `/ops/accounts/import` | 导入一份凭据，成功返回回执（HTTP 200） |
 | GET | `/ops/imports/{import_id}` | 取回某次导入的回执；没收到过 → 404。重试前先查它 |
 | GET | `/ops/accounts/{uid}` | 账号当前状态（是否在池、token 过期时刻、池状态），排障用 |
+| GET | `/ops/pool` | 账号池可用情况：国内 / 国际 / 全池各有多少号、多少可用、剩余多少积分。推送前后用它判断要不要补号 |
 
 ```bash
 curl -s -X POST http://127.0.0.1:7863/ops/accounts/import \
@@ -374,6 +375,22 @@ curl -s -X POST http://127.0.0.1:7863/ops/accounts/import \
 - **同一个 uid 再次导入** 是更新不是新增，并且只在推来的令牌比池里的新（过期时刻更晚）时才覆盖——池里的 refresh token 会被保活轮换，重推一份早先的凭据不会把能用的号换坏。池里那份已被禁用时直接换上并解除禁用。
 - 回执返回后，后台照面板添加账号的口径做一遍：国际版注册激活 + 领试用额度，国内版签到，再查一次余额。这些不占推送方的超时。
 - 非 200 一律表示没导入成功（400 请求不合格 / 401 密钥不对 / 500 落盘失败），可以重试。
+
+`GET /ops/pool` 的响应（`cn` 国内、`intl` 国际、`all` 全池，三段字段相同）：
+
+```json
+{"protocol":"wb-delivery-v1","generated_at":"2026-11-14T12:00:00Z",
+ "cn":  {"total":2,"available":1,"reserve":0,"cooling":0,"suspect":0,"paused":1,"disabled":0,
+         "credits":100,"credits_total":200,"available_credits":80},
+ "intl":{"total":3,"available":2,"reserve":0,"cooling":0,"suspect":0,"paused":0,"disabled":1,
+         "credits":450,"credits_total":1500,"available_credits":400},
+ "all": {"total":5,"available":3,"reserve":0,"cooling":0,"suspect":0,"paused":1,"disabled":1,
+         "credits":550,"credits_total":1700,"available_credits":480}}
+```
+
+- 每个账号只计入一个状态：`available` 可用、`reserve` 余额到了保留线不再接单、`cooling` 冷却中（限流 / 熔断 / 连败降权）、`suspect` 疑似登录失效、`paused` 已暂停选号、`disabled` 已禁用；六项之和等于 `total`。
+- `credits` / `credits_total` 是该域全部账号的积分剩余与总额；`available_credits` 只算可用账号的剩余——冷却、禁用的号余额再多此刻也用不上。余额来自后台定时刷新（默认 5 分钟一轮），刚导入的号要等导入后的那次余额查询回来才有数。
+- 这些数字与面板首页「账号池概况」是同一份统计。
 
 ## 额度窗口探针
 
