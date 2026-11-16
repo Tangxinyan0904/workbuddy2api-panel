@@ -21,9 +21,10 @@ type realmSummary struct {
 	Suspect   int `json:"suspect"`   // 疑似登录失效：会话判死计数已 >0，还没到禁用
 	Paused    int `json:"paused"`    // 已暂停选号
 	Disabled  int `json:"disabled"`  // 已禁用
-	// Credits / CreditsTotal 全部账号的积分剩余与总额；AvailableCredits 只算「可用」
-	// 账号的剩余——冷却、禁用的号余额再多此刻也用不上。企业版不限量（总额 -1）没有
-	// 可相加的数，三项都不计它。
+	// Credits / CreditsTotal 未禁用账号的积分剩余与总额：禁用号的余额是封号前的冻结快照，
+	// pool.Status 对它一律报 0（真实快照在 CreditsRaw），所以不进这里。AvailableCredits
+	// 只算「可用」账号的剩余——冷却中的号余额再多此刻也用不上。企业版不限量（总额 -1）
+	// 没有可相加的数，三项都不计它。
 	Credits          int64 `json:"credits"`
 	CreditsTotal     int64 `json:"credits_total"`
 	AvailableCredits int64 `json:"available_credits"`

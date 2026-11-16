@@ -383,13 +383,13 @@ curl -s -X POST http://127.0.0.1:7863/ops/accounts/import \
  "cn":  {"total":2,"available":1,"reserve":0,"cooling":0,"suspect":0,"paused":1,"disabled":0,
          "credits":100,"credits_total":200,"available_credits":80},
  "intl":{"total":3,"available":2,"reserve":0,"cooling":0,"suspect":0,"paused":0,"disabled":1,
-         "credits":450,"credits_total":1500,"available_credits":400},
+         "credits":400,"credits_total":1000,"available_credits":400},
  "all": {"total":5,"available":3,"reserve":0,"cooling":0,"suspect":0,"paused":1,"disabled":1,
-         "credits":550,"credits_total":1700,"available_credits":480}}
+         "credits":500,"credits_total":1200,"available_credits":480}}
 ```
 
 - 每个账号只计入一个状态：`available` 可用、`reserve` 余额到了保留线不再接单、`cooling` 冷却中（限流 / 熔断 / 连败降权）、`suspect` 疑似登录失效、`paused` 已暂停选号、`disabled` 已禁用；六项之和等于 `total`。
-- `credits` / `credits_total` 是该域全部账号的积分剩余与总额；`available_credits` 只算可用账号的剩余——冷却、禁用的号余额再多此刻也用不上。余额来自后台定时刷新（默认 5 分钟一轮），刚导入的号要等导入后的那次余额查询回来才有数。
+- `credits` / `credits_total` 是该域**未禁用**账号的积分剩余与总额（禁用号的余额是封号前的冻结快照，不计入）；`available_credits` 只算可用账号的剩余——冷却中的号余额再多此刻也用不上。余额来自后台定时刷新（默认 5 分钟一轮），刚导入的号要等导入后的那次余额查询回来才有数。
 - 这些数字与面板首页「账号池概况」是同一份统计。
 
 ## 额度窗口探针

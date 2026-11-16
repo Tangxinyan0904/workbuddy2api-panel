@@ -328,6 +328,8 @@ func TestOpsPoolStatus(t *testing.T) {
 	}
 	e.panel.ops.wg.Wait()
 	// 余额与状态：g1 可用 300/500，g2 可用 100/500，g3 禁用 50/500；c1 可用 80/100，c2 暂停 20/100。
+	// 禁用号的余额是封号前的冻结快照，池子对它一律报 0（pool.activeCredits），所以 g3 的
+	// 50/500 不进任何一项积分；暂停号照常保号、余额是真的，照算。
 	for uid, c := range map[string][2]int64{"g1": {300, 500}, "g2": {100, 500}, "g3": {50, 500}, "c1": {80, 100}, "c2": {20, 100}} {
 		e.pool.ReenableIfCredits(uid, c[0], c[1])
 	}
@@ -351,9 +353,9 @@ func TestOpsPoolStatus(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, got.GeneratedAt); err != nil || got.Protocol != "wb-delivery-v1" {
 		t.Errorf("protocol=%q generated_at=%q", got.Protocol, got.GeneratedAt)
 	}
-	wantIntl := realmSummary{Total: 3, Available: 2, Disabled: 1, Credits: 450, CreditsTotal: 1500, AvailableCredits: 400}
+	wantIntl := realmSummary{Total: 3, Available: 2, Disabled: 1, Credits: 400, CreditsTotal: 1000, AvailableCredits: 400}
 	wantCN := realmSummary{Total: 2, Available: 1, Paused: 1, Credits: 100, CreditsTotal: 200, AvailableCredits: 80}
-	wantAll := realmSummary{Total: 5, Available: 3, Paused: 1, Disabled: 1, Credits: 550, CreditsTotal: 1700, AvailableCredits: 480}
+	wantAll := realmSummary{Total: 5, Available: 3, Paused: 1, Disabled: 1, Credits: 500, CreditsTotal: 1200, AvailableCredits: 480}
 	if got.Intl != wantIntl || got.CN != wantCN || got.All != wantAll {
 		t.Errorf("GET /ops/pool 不符\n intl %+v want %+v\n   cn %+v want %+v\n  all %+v want %+v", got.Intl, wantIntl, got.CN, wantCN, got.All, wantAll)
 	}

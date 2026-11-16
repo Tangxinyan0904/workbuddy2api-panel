@@ -26,7 +26,8 @@ func TestSummarizePool(t *testing.T) {
 		{UID: "c2", Credits: 40, CreditsTotal: 500, DegradeUntil: past},
 		{UID: "c3", Realm: "cn", Credits: 5, CreditsTotal: 500, ReserveBlocked: true},
 		{UID: "c4", Realm: "cn", Credits: 0, CreditsTotal: 500, Cooling: true, ReserveBlocked: true},
-		{UID: "c5", Realm: "cn", Credits: 7, CreditsTotal: 500, Disabled: true, Paused: true, Cooling: true},
+		// 禁用号：池子对它的 Credits / CreditsTotal 一律报 0，真实快照在 CreditsRaw（不进合计）。
+		{UID: "c5", Realm: "cn", CreditsRaw: 7, Disabled: true, Paused: true, Cooling: true},
 		// 国际：可用 2（其中一个企业不限量，不进积分）/ 冷却 2（熔断、连败降权）/ 疑似失效 1 / 暂停 1
 		{UID: "g1", Realm: "global", Credits: 50, CreditsTotal: 200},
 		{UID: "g2", Realm: "global", Credits: 10, CreditsTotal: 200, Cooling: true},
@@ -38,11 +39,11 @@ func TestSummarizePool(t *testing.T) {
 	got := summarizePool(list, now)
 	want := poolSummary{
 		CN: realmSummary{Total: 5, Available: 2, Reserve: 1, Cooling: 1, Disabled: 1,
-			Credits: 152, CreditsTotal: 2500, AvailableCredits: 140},
+			Credits: 145, CreditsTotal: 2000, AvailableCredits: 140},
 		Global: realmSummary{Total: 6, Available: 2, Cooling: 2, Suspect: 1, Paused: 1,
 			Credits: 90, CreditsTotal: 1000, AvailableCredits: 50},
 		All: realmSummary{Total: 11, Available: 4, Reserve: 1, Cooling: 3, Suspect: 1, Paused: 1, Disabled: 1,
-			Credits: 242, CreditsTotal: 3500, AvailableCredits: 190},
+			Credits: 235, CreditsTotal: 3000, AvailableCredits: 190},
 	}
 	if got != want {
 		t.Fatalf("summarizePool 不符\n got %+v\nwant %+v", got, want)
