@@ -1,0 +1,431 @@
+/* skin.css —— 「工业编辑风」皮肤
+ *
+ * 只改观感，不改结构：index.html 的内联样式表原样保留，这里排在它后面加载，
+ * 用同名选择器覆盖。取值与画法参照 endfield-ui 的设计规范（MIT，非官方爱好者项目）：
+ *   https://github.com/icaruszezen/endfield-ui  →  docs/design
+ * 只取了规范里的数值与规则，没有引入它的组件、图片，也没有任何官方素材。
+ *
+ * 四条主线：
+ *   - 纸与墨是主体：大面积只用中性色；信号黄只给主要行动和标题带上的短竖条
+ *   - 默认直角：面板、表格、输入框不倒角；按钮 4px / 2px；会变的状态才用胶囊
+ *   - 不围圈、不投影：层次靠底色差和 1px 线；阴影只给浮层，而且零偏移
+ *   - 表头是墨色标题带；选中是填充反转，不是换个强调色
+ *
+ * 往这里加规则时留意两件事：
+ *   1. 别覆盖内联样式表 @media (max-width: 760px) 里手机版改过的属性（.topbar /
+ *      .view 的 padding、.nav 的定位与宽度、button.xs 的 height、.dlg 的宽度）。
+ *      这个文件靠后加载，同优先级下一覆盖，手机版就坏了。
+ *   2. 外链字体被 CSP 挡着（font-src 落到 default-src 'none'），字体栈只能指望
+ *      系统里已经装着的，所以每一档都留了系统字体兜底。
+ */
+
+/* ── 令牌 ─────────────────────────────────────────────────────────────
+   前半是内联样式表已有的变量（换值即可，全站跟着变），后半 --ef-* 是这套皮肤
+   自己要用、原表里没有对应物的。暗色在 :root，亮色在 [data-theme="light"]，
+   与内联样式表同一个顺序——两条选择器优先级相同，靠先后定胜负。 */
+:root {
+  --bg: #141414; --surface: #1f1f1f; --surface-2: #282828; --raise: #1f1f1f;
+  --line: #383838; --line-soft: #2b2b2b;
+  --ink: #fafafa; --ink-2: #b3b3b3; --ink-3: #8a8a8a;
+  /* 强调色在原表里用得很广：图表的柱子、KPI 的数字、进度条、链接都是它。这里一律
+     给墨色（暗色下是近白），不给信号黄——试过暗色用黄，用量页的柱状图和四个 KPI
+     整片发黄，黄就不再是「这一屏要看的那一处」了。黄另走 --ef-signal / --ef-mark。 */
+  --accent: #fafafa; --accent-ink: #191919; --accent-soft: #282828;
+  --ok: #00d872; --ok-soft: rgb(0 216 114 / .14);
+  --warn: #fc6c00; --warn-soft: rgb(252 108 0 / .16);
+  --bad: #f74040; --bad-soft: rgb(247 64 64 / .16);
+  --shadow: none;
+  --mono: "JetBrains Mono", "Cascadia Code", ui-monospace, "SF Mono", Consolas, monospace;
+  --sans: "HarmonyOS Sans SC", "Noto Sans SC", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+
+  --ef-signal: #fffa00; --ef-signal-pressed: #eeea00; --ef-on-signal: #191919;
+  --ef-sunken: #000000;          /* 凹陷的底：输入框、分段选择的轨道 */
+  --ef-line-strong: #626262;     /* 输入框底边线、空心标签的描边 */
+  --ef-inverse: #fafafa; --ef-on-inverse: #191919;   /* 标题带、选中的那一块 */
+  --ef-mark: #fffa00;            /* 页面底色上的结构竖条（面板标题、当前导航项） */
+  --ef-band-mark: #6b5d00;       /* 标题带上的竖条：暗色下带子是近白，黄压上去看不见 */
+  --ef-hover: rgb(250 250 250 / .05);
+  --ef-focus: #fffa00;           /* 键盘焦点环：暗色黄、亮色墨 */
+  --ef-btn: rgb(255 255 255 / .2); --ef-btn-hover: rgb(255 255 255 / .3);
+  --ef-btn-pressed: rgb(255 255 255 / .15); --ef-on-btn: #d9d9d9;
+  --ef-btn-light: rgb(255 255 255 / .1);
+  --ef-on-status: #191919;       /* 实色状态胶囊上的字 */
+  /* 英文结构层与数字：规范用的 Outfit / Space Grotesk 装了就用，没装落到系统里
+     气质最近的 DIN 一系（Windows 的 Bahnschrift、macOS 的 DIN Alternate）。 */
+  --ef-latin: "Outfit", "Urbanist", "Bahnschrift", "DIN Alternate", var(--sans);
+  --ef-tech: "Space Grotesk", "Bahnschrift", "DIN Alternate", var(--sans);
+}
+[data-theme="light"] {
+  --bg: #ffffff; --surface: #fafafa; --surface-2: #f2f2f2; --raise: #ffffff;
+  --line: #d9d9d9; --line-soft: #e6e6e6;
+  --ink: #191919; --ink-2: #626262; --ink-3: #8a8a8a;
+  --accent: #191919; --accent-ink: #ffffff; --accent-soft: #e6e6e6;
+  --ok: #007f43; --ok-soft: rgb(0 127 67 / .1);
+  --warn: #b74e00; --warn-soft: rgb(183 78 0 / .1);
+  --bad: #de0909; --bad-soft: rgb(222 9 9 / .08);
+  --shadow: none;
+
+  --ef-sunken: #f2f2f2;
+  --ef-line-strong: #b3b3b3;
+  --ef-inverse: #191919; --ef-on-inverse: #ffffff;
+  --ef-mark: #191919;
+  --ef-band-mark: #fffa00;
+  --ef-hover: rgb(25 25 25 / .05);
+  --ef-focus: #191919;
+  --ef-btn: #383838; --ef-btn-hover: #484848; --ef-btn-pressed: #282828; --ef-on-btn: #eeeeee;
+  --ef-btn-light: #e6e6e6;
+  --ef-on-status: #ffffff;
+}
+
+/* ── 形状：先全部直角，再把该圆的放回去 ─────────────────────────────────
+   用 !important 一次压平，而不是逐个选择器改：内联样式表里有几十处 6 – 13px 的
+   圆角，上游还在不断加新组件，逐个跟不过来；压平之后新组件自动就是直角。
+   该圆的只有三类：圆点、胶囊、按钮的微圆角，都在下面点名放回。 */
+*, *::before, *::after { border-radius: 0 !important; }
+.pulse, .qdot, .acct-icon { border-radius: 50% !important; }
+.tag, .version-update, .events-badge, .tag-badge, .chips .chip { border-radius: 999px !important; }
+
+::selection { background: var(--ef-signal); color: var(--ef-on-signal); }
+:focus-visible { outline-color: var(--ef-focus); }
+
+/* 原生控件（下拉的弹出列表、日期选择、滚动条）跟着主题走，不然暗色下是一块块白的。 */
+:root { color-scheme: dark; scrollbar-color: var(--ef-line-strong) transparent; }
+[data-theme="light"] { color-scheme: light; }
+
+/* ── 侧轨 ───────────────────────────────────────────────────────────── */
+.nav { background: var(--bg); }
+.brand { position: relative; padding-bottom: 22px; border-bottom-color: var(--line); }
+/* 品牌区底下一条 45° 斜纹：这一屏唯一的一处纹理（按钮上的点阵除外）。 */
+.brand::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 6px;
+  background: repeating-linear-gradient(135deg, var(--line) 0 1.5px, transparent 1.5px 6px);
+}
+.brand .name {
+  display: flex; align-items: center; gap: 9px;
+  font: 700 14px/1.2 var(--ef-latin); letter-spacing: .08em; text-transform: uppercase;
+}
+.brand .name::before { content: ""; flex: none; width: 4px; height: 16px; background: var(--ef-mark); }
+.brand-version { padding-left: 13px; }
+.brand .sub { font-family: var(--ef-tech); letter-spacing: .04em; }
+.brand .sub::before { content: "// "; }
+.version-update:hover:not(:disabled) { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+
+.nav ul { padding: 10px 0; overflow-y: auto; min-height: 0; }
+.nav a {
+  position: relative; height: 40px; padding: 0 18px; margin: 0; gap: 12px;
+  font-weight: 500;
+}
+.nav a:hover { background: var(--ef-hover); }
+/* 当前项：一块浅灰底 + 左缘竖条。不换字色——黄留给主要行动。 */
+.nav a.on { background: var(--accent-soft); color: var(--ink); font-weight: 600; }
+.nav a.on::before {
+  content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--ef-mark);
+}
+.nav a svg { width: 16px; height: 16px; opacity: 1; }
+.nav .sig { border-top-color: var(--line); font-family: var(--ef-tech); letter-spacing: .02em; }
+
+/* ── 顶栏 ─────────────────────────────────────────────────────────────
+   标题后面那一行改成微标行的写法：// 起头、技术字体。原来的「/」分隔符让给它。 */
+.topbar { background: var(--bg); }
+.topbar h2 { font-size: 18px; font-weight: 700; letter-spacing: 0; }
+.topbar .sep { display: none; }
+.topbar .meta { font: 500 12px/1.2 var(--ef-tech); letter-spacing: .03em; color: var(--ink-2); }
+.topbar .meta::before { content: "//"; margin-right: 6px; color: var(--ink-3); }
+
+/* ── 按钮 ─────────────────────────────────────────────────────────────
+   默认是深灰的「控件」档；黄色只给 .primary；.xs（卡片头工具条、表格行内操作）
+   数量多，用浅灰一档，悬停时反转成墨底。边框保留 1px 透明的，盒子尺寸不变。 */
+button {
+  background: var(--ef-btn); color: var(--ef-on-btn); border-color: transparent;
+  border-radius: 4px !important; font-weight: 500;
+  transition: background .2s ease, color .2s ease;
+}
+button:hover:not(:disabled) { background: var(--ef-btn-hover); color: #fff; border-color: transparent; }
+button:active:not(:disabled) { background: var(--ef-btn-pressed); }
+
+button.primary {
+  background: var(--ef-signal); color: var(--ef-on-signal); border-color: transparent;
+  font-weight: 600; box-shadow: 0 0 12px rgb(0 0 0 / .3);
+}
+button.primary:hover:not(:disabled) { background: var(--ef-signal); color: var(--ef-on-signal); filter: none; }
+button.primary:active:not(:disabled) { background: var(--ef-signal-pressed); }
+
+button.ghost { background: transparent; color: var(--ink); }
+button.ghost:hover:not(:disabled) { background: var(--ef-hover); color: var(--ink); }
+button.ghost:active:not(:disabled) { background: var(--accent-soft); }
+
+button.danger { background: #de0909; color: #fff; }
+button.danger:hover:not(:disabled) { background: #c40808; color: #fff; border-color: transparent; }
+button.ghost.danger { background: transparent; color: var(--bad); }
+button.ghost.danger:hover:not(:disabled) { background: #de0909; color: #fff; }
+
+/* .xs 排在 .ghost / .primary / .danger 之后：行内操作是 class="xs ghost"，
+   两条优先级相同，要 .xs 的浅灰底胜出。 */
+button.xs { background: var(--ef-btn-light); color: var(--ink); border-radius: 2px !important; }
+/* 浅色按钮表面的点阵（规范：墨色 8%，4px 一格）。暗色下按钮是半透明白，点阵压不出来，不画。 */
+[data-theme="light"] button.xs {
+  background-image: radial-gradient(rgb(25 25 25 / .08) 1px, transparent 1px);
+  background-size: 4px 4px;
+}
+button.xs:hover:not(:disabled) { background: var(--ef-inverse); color: var(--ef-on-inverse); }
+button.xs:active:not(:disabled) { background: var(--ef-inverse); opacity: .85; }
+/* 行内的主要动作（解冻 / 恢复选号）用墨底而不是黄：冻结的号一多，每行一个黄块，
+   黄就不再是「这一屏唯一要看的那一处」了。黄只留给右上角的添加账号。 */
+button.xs.primary { background: var(--ef-inverse); color: var(--ef-on-inverse); box-shadow: none; }
+button.xs.primary:hover:not(:disabled) { background: var(--ef-signal); color: var(--ef-on-signal); }
+button.xs.danger { background-color: var(--ef-btn-light); color: var(--bad); }
+button.xs.danger:hover:not(:disabled) { background: #de0909; color: #fff; }
+
+/* 自带透明底的几种按钮：上面通用的悬停底色不该落到它们身上。 */
+.pk-group-toggle:hover:not(:disabled) { background: transparent; color: var(--ink); text-decoration: underline; }
+
+/* ── 输入框：凹陷的底 + 一条底边线，状态靠这条线的颜色说 ───────────────── */
+input, select, textarea {
+  background-color: var(--ef-sunken); border-color: transparent;
+  border-bottom: 2px solid var(--ef-line-strong);
+}
+input:hover, select:hover, textarea:hover { border-bottom-color: var(--ink-2); }
+input:focus, select:focus, textarea:focus { border-color: transparent; border-bottom-color: var(--ink); }
+input.invalid, input.invalid:focus { border-color: transparent; border-bottom-color: var(--bad); }
+/* 复选与单选：自己画。方形 / 圆形，凹陷底 + 2px 描边；选中是墨底配黄色记号。
+   原生样式跟不了这套配色（accent-color 只能给一个颜色，勾的颜色由浏览器挑）。
+   全局 input 有 padding 和 100% 宽，去掉原生外观后会真的生效，这里一并归零。
+   对勾是一张内联 SVG（CSP 的 img-src 放行 data:），颜色写不了变量，所以亮暗各一条：
+   亮色是墨底黄勾；暗色下「墨底」反转成近白，黄勾压不出来，换成深黄。 */
+input[type=checkbox], input[type=radio] {
+  -webkit-appearance: none; appearance: none; flex: none; cursor: pointer;
+  /* 尺寸用 !important：原表里有好几条按上下文改 input 宽高的规则（卡片头里 width:auto、
+     筛选栏里 height:28px），优先级都比这里高，落到自绘的方框上就被压成一条竖线。 */
+  width: 16px !important; height: 16px !important; padding: 0 !important; vertical-align: -3px;
+  background: var(--ef-sunken); border: 2px solid var(--ef-line-strong);
+}
+input[type=radio] { border-radius: 50% !important; }
+input[type=checkbox]:hover, input[type=radio]:hover { border-color: var(--ink-2); }
+input[type=checkbox]:checked {
+  border-color: var(--ef-inverse);
+  background: var(--ef-inverse) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.2l2.6 2.6L10 3.4' fill='none' stroke='%236b5d00' stroke-width='2'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
+}
+[data-theme="light"] input[type=checkbox]:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 6.2l2.6 2.6L10 3.4' fill='none' stroke='%23fffa00' stroke-width='2'/%3E%3C/svg%3E");
+}
+input[type=checkbox]:indeterminate {
+  border-color: var(--ef-inverse);
+  background: linear-gradient(var(--ef-band-mark), var(--ef-band-mark)) center / 8px 2px no-repeat, var(--ef-inverse);
+}
+input[type=radio]:checked {
+  border-color: var(--ef-inverse);
+  background: radial-gradient(var(--ef-band-mark) 0 3px, var(--ef-inverse) 3.5px);
+}
+input[type=checkbox]:disabled, input[type=radio]:disabled { opacity: .5; cursor: default; }
+/* 放在凹陷底色的筛选栏里时换成四边描边 + 页面底色，不然看不出是个能填的格子。 */
+.fbar > input, .fbar > select { background-color: var(--bg); border: 1px solid var(--ef-line-strong); }
+
+/* ── 分段选择（视图内的维度切换、域切换、弹窗页签）──────────────────────
+   轨道同输入框：凹陷底 + 底边线；选中的那一段填充反转。高度仍是 28px：
+   .vtabs 2 + 22 + 2 + 底边 2，.seg 3 + 20 + 3 + 底边 2。 */
+.vtabs, .seg, .dlg .tabs {
+  background: var(--ef-sunken); border: 0; border-bottom: 2px solid var(--ef-line-strong);
+  padding: 2px; gap: 0;
+}
+.seg { padding: 3px 2px; }
+.vtabs button, .seg button, .dlg .tabs .tab {
+  border-radius: 0 !important; color: var(--ink-2); font-weight: 500;
+}
+.vtabs button:hover:not(:disabled), .seg button:hover:not(:disabled), .dlg .tabs .tab:hover:not(:disabled) {
+  background: var(--ef-hover); color: var(--ink);
+}
+.vtabs button.on, .vtabs button.on:hover:not(:disabled),
+.seg button[aria-pressed="true"], .seg button[aria-pressed="true"]:hover:not(:disabled),
+.dlg .tabs .tab.on, .dlg .tabs .tab.on:hover:not(:disabled) {
+  background: var(--ef-inverse); color: var(--ef-on-inverse); box-shadow: none;
+}
+.vtabs .cnt, .vtabs button.on .cnt { color: inherit; opacity: .6; font-family: var(--ef-tech); }
+
+/* 筛选胶囊：细边空心，选中反转为墨底。 */
+.chips .chip { background: transparent; color: var(--ink-2); border: 1px solid var(--ef-line-strong); }
+.chips .chip:hover:not(:disabled) { background: var(--ef-hover); color: var(--ink); border-color: var(--ef-line-strong); }
+.chips .chip.on, .chips .chip.on:hover:not(:disabled) {
+  background: var(--ef-inverse); color: var(--ef-on-inverse); border-color: transparent;
+}
+
+/* ── 面板 ─────────────────────────────────────────────────────────────
+   直角、1px 线、不投影（--shadow 已是 none）。标题左缘一条短竖条。 */
+.box > header { border-bottom-color: var(--line); }
+.box > header h3 { position: relative; font-size: 14px; font-weight: 700; }
+/* 竖条挂在标题上而不是 header 上：窄屏下 header 会折成几行，挂在 header 上的竖条
+   居中在整块的中间，对不上标题那一行。-17px = header 的左内边距，贴到面板左缘。 */
+.box > header h3::before {
+  content: ""; position: absolute; left: -17px; top: 50%; width: 4px; height: 16px; margin-top: -8px;
+  background: var(--ef-mark);
+}
+
+/* ── 表格 ─────────────────────────────────────────────────────────────
+   表头是标题带：反转底、反转字，左端一条短竖条。行之间只有横线，不画斑马纹，
+   悬停是墨色 5%（不用 --surface-2：暗色下那会变成「悬停变亮、选中更亮」分不开）。 */
+.acc th, .event-table th {
+  background: var(--ef-inverse); color: var(--ef-on-inverse);
+  font-size: 12px; font-weight: 500; border-bottom: 0; padding-top: 7px; padding-bottom: 7px;
+}
+.req-wrap thead th { background: var(--ef-inverse); }
+/* 竖条画在第一格上。账号表第一格是 3px 的健康色条列，整格正好就是竖条；
+   模型表把那一列藏了，画在第二格。 */
+.acc th:first-child, .acc.md th:nth-child(2), .event-table th:first-child {
+  box-shadow: inset 4px 0 0 var(--ef-band-mark);
+}
+.acc td { border-bottom-color: var(--line); }
+.acc tbody tr:hover, .acc.zebra tbody tr:hover, .event-table tbody tr:hover { background: var(--ef-hover); }
+.acc.zebra tbody tr:nth-child(even) { background: transparent; }
+
+/* 数字：技术字体 + 等宽数字。--mono 留给 uid、日志这些要严格等宽的。 */
+.num, .cred .n, .stat .v, .stats .st .v, .kpi .v, .pk-card .big, .usage-line { font-family: var(--ef-tech); }
+
+/* ── 标签 ─────────────────────────────────────────────────────────────
+   形状就是语义：直角 = 归档性的、不变的信息（国际版 / 企业版）；
+   胶囊 = 会变的状态。状态里正常的那一种退到空心，要人处理的才是实色。 */
+.realm-tag { background: var(--bg); color: var(--ink); border: 1px solid var(--ef-line-strong); }
+.tag { border: 1px solid transparent; padding: 0 9px; line-height: 18px; }
+.tag.ok { background: transparent; color: var(--ok); border-color: currentColor; }
+.tag.warn { background: var(--warn); color: var(--ef-on-status); }
+.tag.bad { background: var(--bad); color: var(--ef-on-status); }
+.tag.mute { background: transparent; color: var(--ink-2); border-color: var(--ef-line-strong); }
+.md-avail { padding: 0 6px; line-height: 14px; }
+
+/* 账号行里的用量：四个数原来各自一个彩色小块，改成一行等宽数字、之间一条细线。 */
+.usage-line { gap: 0; }
+.usage-item, .usage-count, .usage-total, .usage-latency, .usage-rate {
+  background: none; border: 0; box-shadow: none; color: var(--ink); padding: 0 8px;
+}
+.usage-item + .usage-item { border-left: 1px solid var(--line); }
+.usage-item:first-child { padding-left: 0; }
+.usage-item em, .usage-total em { color: var(--ink-3); }
+.usage-latency, .usage-rate { color: var(--ink-2); }
+
+/* 限流提示：不围圈，左缘一条色条。 */
+.rate-limit { border: 0; border-left: 3px solid var(--warn); background: var(--surface-2); }
+.rate-limit.model-unavailable { border-left-color: var(--ef-line-strong); }
+
+/* ── 浮层：整圈 1px 线 + 零偏移的环境阴影 ────────────────────────────── */
+.veil { background: rgb(0 0 0 / .5); }
+.dlg { box-shadow: 0 0 24px rgb(0 0 0 / .3); }
+.dlg header { border-bottom-color: var(--line); }
+.dlg header h3 { font-weight: 700; }
+.dlg footer { border-top-color: var(--line); }
+.tst { border-top: 0; border-right: 0; border-bottom: 0; box-shadow: 0 0 12px rgb(0 0 0 / .3); }
+
+/* ══ 以下按页面分段：通用控件上面已经换过，这里只收各页自己的东西 ══════════ */
+
+/* ── 统计块（用量的 KPI、余额趋势与请求记录的指标行）────────────────────
+   一个数字不装进卡片：去掉底和框，只留左缘那条竖线。标签是微标的写法，// 起头。 */
+.kpi { background: transparent; border: 0; padding-left: 14px; }
+.kpi::before { width: 4px; opacity: 1; }
+.kpi.c-mute, .kpi.c-soft { --kpi-c: var(--ef-line-strong); }
+.kpi .kbar { height: 3px; }
+.kpi .k::before, .stat .k::before, .stats .st .k::before { content: "// "; color: var(--ef-line-strong); }
+.stats, .stat, .stats .st { border-color: var(--line); }
+.box > .stats { border-bottom-color: var(--line); }
+
+/* 图表：不再是卡片里的卡片。去掉自己的底和框，图例那一行下面一条线。 */
+.uschart { border: 0; background: transparent; }
+.uschart-hd { padding-left: 0; padding-right: 0; border-bottom-color: var(--line); }
+.uschart-body { padding-left: 0; padding-right: 0; }
+.uschart-body .tk, .uschart-body .tk-avg, .uschart-body .tk-peak { font-family: var(--ef-tech); }
+
+/* ── 积分构成 ───────────────────────────────────────────────────────── */
+.pk-card { border-color: var(--line); background: var(--bg); }
+.pk-card .big { letter-spacing: 0; }
+.pk-card .realm { font-family: var(--ef-tech); text-transform: uppercase; letter-spacing: .04em; }
+.pk-expiry-foot { border-top-color: var(--line); }
+.pk-group-toggle { font-weight: 500; }
+
+/* ── 代理池 ─────────────────────────────────────────────────────────── */
+.proxy-section { border-top-color: var(--line); }
+.proxy-section textarea {
+  background: var(--ef-sunken); border: 0; border-bottom: 2px solid var(--ef-line-strong);
+}
+.proxy-section textarea:focus { outline: none; border-bottom-color: var(--ink); }
+.proxy-section summary, .exp-total summary { font-weight: 600; color: var(--ink); }
+.exp-total { border-top-color: var(--line); }
+
+/* ── 任务中心 ───────────────────────────────────────────────────────── */
+/* 这个下拉自带一张箭头底图，background 是简写，要点名才盖得住。 */
+.sel-note select {
+  background-color: var(--ef-sunken); border-color: transparent;
+  border-bottom: 2px solid var(--ef-line-strong); font-weight: 500;
+}
+.qgroup + .qgroup { border-top-color: var(--line); }
+.qrow:hover { background: var(--ef-hover); }
+.qrow .code { font-family: var(--mono); }
+.qprog .qbar { background: var(--line); }
+
+/* ── 模型与档位 / 模型规则 ──────────────────────────────────────────── */
+.acc.md td.gw select:disabled { background-color: transparent; border-bottom-color: var(--line); }
+/* 规则卡是一组并列的同类条目，可以是卡片：页面底色 + 一圈线。 */
+.rule { border-color: var(--line); background: var(--bg); }
+/* 模型名是归档性的信息：直角空心标签，不是胶囊。 */
+.rule-models .chip { background: transparent; border-color: var(--ef-line-strong); color: var(--ink); }
+.pick:hover { background: var(--ef-hover); }
+
+/* ── 配置 ───────────────────────────────────────────────────────────── */
+legend { font-family: var(--ef-tech); letter-spacing: .04em; color: var(--ink-2); }
+legend::before { content: "// "; color: var(--ef-line-strong); }
+.hr { background: var(--line); }
+.savebar { border-top-color: var(--line); }
+code { font-family: var(--mono); }
+
+/* ── 请求事件日志 ─────────────────────────────────────────────────────
+   这一页原来有一批写死的颜色（蓝、绿、紫、琥珀），收回到墨色与三种状态色。 */
+.events-header h3::before { left: -20px; }
+.events-badge { background: transparent; border-color: var(--ef-line-strong); font-family: var(--ef-tech); }
+.events-filter-bar { background: var(--surface-2); border-bottom-color: var(--line) !important; }
+.events-filter-group select { background-color: var(--bg); border: 1px solid var(--ef-line-strong); }
+.event-table td { border-bottom-color: var(--line); }
+.acct-icon { background: var(--ef-line-strong); }
+.tag-badge { padding: 0 9px; line-height: 18px; font-weight: 500; }
+.tag-success { background: transparent; color: var(--ok); border-color: currentColor; }
+.tag-warn { background: var(--warn); color: var(--ef-on-status); border-color: transparent; }
+.tag-error { background: var(--bad); color: var(--ef-on-status); border-color: transparent; }
+.pill-effort { background: transparent; border-color: var(--ef-line-strong); color: var(--ink); }
+.req-tag { color: var(--ink); font-family: var(--ef-tech); letter-spacing: .04em; }
+.tok-in, .tok-out { color: var(--ink-2); }
+.tok-think { color: var(--ink-3); }
+.cache-hit { color: var(--ink-2); }
+.time-cell .t-time, .metric-main, .token-cell .tok-total, .cache-cell .cache-rate,
+.token-breakdown, .cache-breakdown, .metric-sub, .time-cell .t-date { font-family: var(--ef-tech); }
+.ip-mono { font-family: var(--mono); }
+.ev-ctx-role { font-family: var(--ef-tech); }
+
+/* ── 运行日志 ─────────────────────────────────────────────────────────
+   日志框是一块凹陷的终端区。 */
+#logBox { background: var(--ef-sunken); }
+.bh-sep td { border-top-color: var(--line); }
+
+/* ── 弹窗里的零件 ───────────────────────────────────────────────────── */
+.dlg header h3 { position: relative; }
+.dlg header h3::before {
+  content: ""; position: absolute; left: -20px; top: 50%; width: 4px; height: 16px; margin-top: -8px;
+  background: var(--ef-mark);
+}
+.url { background: var(--ef-sunken); border: 0; border-left: 3px solid var(--ef-mark); color: var(--ink); }
+.vc { border-color: var(--line); background: var(--bg); }
+.vc:hover { border-color: var(--ef-line-strong); }
+.vc .ft code { background: var(--ef-sunken); border-color: transparent; }
+.tab-panel + .tab-panel { border-top-color: var(--line); }
+
+/* 模型规则页的标签说的是「这是哪一类规则」，不是状态：直角，黑名单墨底、白名单空心。
+   规则卡里的模型名同理（它们套着 .chips，上面按筛选胶囊处理了，这里收回直角）。 */
+.rule-models .chip { border-radius: 0 !important; }
+#view-modelrules .tag { border-radius: 0 !important; }
+#view-modelrules .tag.ok { color: var(--ink); border-color: var(--ef-line-strong); }
+#view-modelrules .tag.bad { background: var(--ef-inverse); color: var(--ef-on-inverse); }
+
+/* 模型表里的标签大多不是状态：档位（low / medium / high）、能力（工具 / 视觉）、
+   付费层级原表都借了 .tag.warn 的颜色，按状态画就成了一整页橙色实心胶囊。
+   这里收成直角空心标签；真正的状态（繁忙度、可用账号数）点名放回胶囊。 */
+.acc.md .tag { border-radius: 0 !important; }
+.acc.md .tag.warn { background: transparent; color: var(--ink); border-color: var(--ef-line-strong); }
+.acc.md .tag.ok { background: transparent; color: var(--ink); border-color: var(--ink); }
+.acc.md .tag.md-avail, .acc.md .tag[title^="上游繁忙度"] { border-radius: 999px !important; }
+.acc.md .tag.md-avail.ok { color: var(--ok); border-color: currentColor; }
+.acc.md .tag.md-avail.warn, .acc.md .tag.warn[title^="上游繁忙度"] {
+  background: var(--warn); color: var(--ef-on-status); border-color: transparent;
+}

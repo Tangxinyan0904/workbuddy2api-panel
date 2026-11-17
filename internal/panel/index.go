@@ -4,6 +4,7 @@
 //   - index.html  页面骨架
 //   - theme.js    首屏主题预热（<head> 同步加载，早于样式表）
 //   - app.js      全部前端逻辑（独立文件而非内联，为了启用无需 unsafe-inline 的严格 CSP）
+//   - skin.css    皮肤：只改观感的覆盖样式，排在 index.html 内联样式表之后加载
 //
 // 安全头对"面板页面与全部 /panel/api/* 响应"统一生效：CSP 限制脚本只能来自本服务，
 // 禁止被 iframe 嵌套（防点击劫持），禁 MIME 嗅探，并声明不泄露 Referer 出去。
@@ -25,6 +26,12 @@ var themeJS []byte
 
 //go:embed app.js
 var appJS []byte
+
+// skinCSS 皮肤覆盖样式。单独成文件而不是改 index.html 里的内联样式表：那张表上游
+// 改得很勤，皮肤写进去每次同步都要解冲突；放在外面，index.html 只多一行 <link>。
+//
+//go:embed skin.css
+var skinCSS []byte
 
 // 内容指纹（issue #33）：把脚本 URL 绑到脚本内容上。
 //
@@ -50,6 +57,7 @@ func fingerprint(b []byte) string {
 var indexHTML = func() []byte {
 	s := strings.ReplaceAll(string(indexHTMLRaw), `src="theme.js"`, `src="theme.js?v=`+fingerprint(themeJS)+`"`)
 	s = strings.ReplaceAll(s, `src="app.js"`, `src="app.js?v=`+fingerprint(appJS)+`"`)
+	s = strings.ReplaceAll(s, `href="skin.css"`, `href="skin.css?v=`+fingerprint(skinCSS)+`"`)
 	return []byte(s)
 }()
 
@@ -100,6 +108,15 @@ func (p *Panel) themeScript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(themeJS)
+}
+
+// skinStyle 输出皮肤样式表（同源样式，CSP style-src 'self' 放行）。
+func (p *Panel) skinStyle(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(skinCSS)
 }
 
 // appScript 输出前端逻辑（同源脚本，供 CSP script-src 'self' 加载）。
