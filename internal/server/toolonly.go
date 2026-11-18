@@ -31,8 +31,10 @@ package server
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"log"
 	"strings"
+	"unicode"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
@@ -119,11 +121,18 @@ var toolOnlyClosingMarkers = []string{
 // toolOnlyLastSentence 取最后一个句末标点之后的那一句（去掉尾部标点）。
 // 只按句末标点切（不按逗号）："检查完了，我继续修下一个" 整句都算最后一句，
 // 切成半句反而会把意图词切走。
+//
+// 半角 . ! ? 只有后面是空白或文本结尾才算句末：文件名（UnityManual.html、check.go）、
+// 版本号（v1.2）、URL 里的点不是句子边界，按它切会把句子从中间截断（"我将开始修改
+// internal/verify/check.go" 会被切成 "go"）。全角 。！？ 任何位置都算句末。
 func toolOnlyLastSentence(s string) string {
 	rs := []rune(strings.TrimRight(s, " \t\r\n"))
 	start, end := 0, len(rs)
 	for i := len(rs) - 1; i >= 0; i-- {
 		if !strings.ContainsRune("。！？!?.", rs[i]) {
+			continue
+		}
+		if rs[i] < 0x80 && i+1 < len(rs) && !unicode.IsSpace(rs[i+1]) {
 			continue
 		}
 		if i == end-1 {
@@ -166,68 +175,81 @@ func lastMessageIsToolResult(body []byte) bool {
 // tryToolOnlyRescue 安全续写：只采纳工具调用，正文一律丢弃。
 func (r *continueReader) tryToolOnlyRescue() bool {
 	switch {
-	case r.toolOnlyTried, r.narrationTries > 0, r.errSeen, r.toolSeen, r.clientGone(), r.outputCapped():
-		return false
+	case r.toolOnlyTried:
+		return r.skip("toolonly", "tried")
+	case r.narrationTries > 0:
+		return r.skip("toolonly", "narration_first")
+	case r.errSeen:
+		return r.skip("toolonly", "err_frame")
+	case r.toolSeen:
+		return r.skip("toolonly", "tool_seen")
+	case r.clientGone():
+		return r.skip("toolonly", "client_gone")
+	case r.outputCapped():
+		return r.skip("toolonly", "output_capped")
 	case r.finish != "stop":
-		return false
+		return r.skip("toolonly", "finish_not_stop")
 	case r.text.Len() == 0 || r.text.Len() > toolOnlyMaxBytes:
-		return false
+		return r.skip("toolonly", "text_len")
 	case r.atSegmentCap():
-		return false
+		return r.skip("toolonly", "segment_cap")
 	}
 	// 正文里含工具调用标记（DSML / XML 形态）：客户端会自己解析执行，这不是「提前收尾」。
 	if hasToolCallMarkup(r.text.String()) {
-		return false
+		return r.skip("toolonly", "tool_markup")
 	}
 	// 模型在等用户拍板（问句 / 「请确认后我再…」）：故意的收尾，不能替它继续。
 	// 这条比长度闸门更优先——线上就是这么把「等确认的邮件」直接发出去的（issue #209）。
 	if textYieldsToUser(r.text.String()) {
-		return false
+		return r.skip("toolonly", "yields_to_user")
 	}
 	// 正文已经像最终答复（够长 + 以句末标点收尾）：不救。见 toolOnlyFinalAnswerBytes
 	// 的实测依据——不加这条时 agent 客户端的每个回合都会被推着多调一次工具。
 	if toolOnlyLooksFinished(r.text.String()) {
-		return false
+		return r.skip("toolonly", "looks_finished")
 	}
 	// 尾部落在预告符上：交给 narration（那条会把正文接上去，比这里更合适）。
 	if narrationTailSuspends(r.text.String()) {
-		return false
+		return r.skip("toolonly", "tail_suspends")
 	}
 	declared, toolTurn := bodyToolShape(r.body)
-	if !declared || !toolTurn || !lastMessageIsToolResult(r.body) {
-		return false
+	if !declared || !toolTurn {
+		return r.skip("toolonly", "no_tool_history")
+	}
+	if !lastMessageIsToolResult(r.body) {
+		return r.skip("toolonly", "last_not_tool_result")
 	}
 	// prompt 未知（上游没给 usage）就不救：无法区分长会话与一句问答。
-	if p, ok := r.usage["prompt_tokens"].(float64); !ok || p < toolOnlyMinPrompt {
-		return false
+	p, ok := r.usage["prompt_tokens"].(float64)
+	if !ok {
+		return r.skip("toolonly", "usage_unknown")
+	}
+	if p < toolOnlyMinPrompt {
+		return r.skip("toolonly", "prompt_short")
 	}
 	body, err := r.continuationBodyWithNudge(toolOnlyNudge)
 	if err != nil {
-		return false
+		return r.skip("toolonly", "body_build_failed")
 	}
 	r.toolOnlyTried = true
 	// 首段的终态帧先存起来：续写段如果只给正文，要原样回放这一份。
 	r.origFinish, r.origTail = r.finish, r.tail
-	rc, status, _, terr := r.up.ChatStreamContext(r.ctx, r.acct, body, r.clientIP, r.meta, nil)
-	if terr != nil || status >= 400 || rc == nil {
-		if rc != nil {
-			rc.Close()
-		}
+	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
+	return r.openSegmentAsync(switchToolOnly, body, func(rc io.ReadCloser) {
+		r.seg++
+		r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
+		r.finish, r.tail = "", nil
+		r.toolOnly = true
+		r.toolOnlyFailed = false
+		r.toolCallBuf, r.toolCallNames, r.toolCallArgs = nil, nil, nil
+		r.segCompletion, r.segThink = 0, 0
+		log.Printf("[toolonly] acct=%s model=%s seg=%d 正文只有 %dB 就收尾（末条是工具结果）→ 试续一次，只采纳工具调用",
+			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, r.text.Len())
+	}, func(status int, terr error) {
 		r.origFinish, r.origTail = "", nil
 		log.Printf("WARN: [toolonly] acct=%s seg=%d 续写请求失败（status=%d err=%v）→ 按原样收尾",
 			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, terr)
-		return false
-	}
-	r.seg++
-	r.cur, r.br = rc, bufio.NewReaderSize(rc, 64*1024)
-	r.finish, r.tail = "", nil
-	r.toolOnly = true
-	r.toolOnlyFailed = false
-	r.toolCallBuf, r.toolCallNames, r.toolCallArgs = nil, nil, nil
-	r.segCompletion, r.segThink = 0, 0
-	log.Printf("[toolonly] acct=%s model=%s seg=%d 正文只有 %dB 就收尾（末条是工具结果）→ 试续一次，只采纳工具调用",
-		logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, r.text.Len())
-	return true
+	})
 }
 
 // toolOnlyFrame 「只采纳工具调用」段的全部 data 帧都走这里（frame() 入口改道）。
