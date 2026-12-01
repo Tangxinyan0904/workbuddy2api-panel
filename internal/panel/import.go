@@ -127,6 +127,9 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	// 多半随之作废（旧导出与池里是同一条登录链时），此时落盘失败也必须把新凭据放进内存，
 	// 否则这个号就真的只能重新登录了。调用方串行调用（求证回调自己持 mu）。
 	commit := func(ia importAcct, verified bool) {
+		// 串行凭证写入、入池和恢复，避免清理封禁账号时误删刚导入的新凭证。
+		p.reloadMu.Lock()
+		defer p.reloadMu.Unlock()
 		if err := ia.a.SaveAtomic(); err != nil {
 			if !verified {
 				skipped++

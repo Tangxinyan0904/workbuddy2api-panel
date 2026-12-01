@@ -2672,8 +2672,15 @@ func TestApplyErrorPolicyAuthForbiddenStillDisables(t *testing.T) {
 	h.applyErrorPolicy("u1", upstream.ErrAccountFault, `{"code":11140,"msg":"request illegal"}`, "m", nil)
 
 	st, _ := p.Status("u1")
-	if !st.Disabled {
+	if !st.Disabled || st.DisabledReason != pool.ConfirmedUpstreamBanReason {
 		t.Fatalf("11140 授权风控应硬禁用: %+v", st)
+	}
+
+	p.Add(&auth.Auth{UID: "u2"})
+	h.applyErrorPolicy("u2", upstream.ErrAccountFault, `{"code":10001,"msg":"request illegal"}`, "m", nil)
+	st, _ = p.Status("u2")
+	if st.DisabledReason == pool.ConfirmedUpstreamBanReason || strings.Contains(st.DisabledReason, "11140") {
+		t.Fatalf("未确认的账号故障不能标为已封禁: %+v", st)
 	}
 }
 

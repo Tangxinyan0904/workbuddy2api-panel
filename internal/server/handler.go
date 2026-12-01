@@ -3133,13 +3133,17 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 					"channel verification blocked (11-128 request illegal)")
 				return
 			}
-			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 request illegal); appeal in WorkBuddy (submit feedback) to lift the restriction")
+			if upstream.IsAccountRestriction(body) {
+				h.cfg.Pool.Disable(uid, pool.ConfirmedUpstreamBanReason)
+			} else {
+				h.cfg.Pool.Disable(uid, "上游账号授权失败（未确认封禁）")
+			}
 			return
 		}
 		// 11140 的中文风控文书（"账号存在异常行为，已被限制使用" / "unusual activity"）：
 		// 与上面的英文形态同一个判据、同一处置——禁用该号 + 通知调用方停手（restrict.go）。
 		if upstream.IsRestricted(body) {
-			h.cfg.Pool.Disable(uid, "account restricted by upstream (11140 unusual activity); appeal in WorkBuddy (submit feedback) to lift the restriction")
+			h.cfg.Pool.Disable(uid, pool.ConfirmedUpstreamBanReason)
 			return
 		}
 		h.cfg.Pool.Cooldown(uid, pool.CoolSoft, h.softCooldown(), "account fault (14017)")

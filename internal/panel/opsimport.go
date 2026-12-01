@@ -182,7 +182,6 @@ func (p *Panel) opsImport(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
 			return
 		}
-		p.cfg.Pool.Revive(uid) // 新凭据 = 人工恢复口径（同面板登录）：清掉旧凭据留下的禁用 / 冷却
 	} else if err := existing.SaveAtomic(); err != nil {
 		// 不覆盖时回执仍要说 persisted：把池里现行的那份再落一次盘，说的才是实话。
 		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())

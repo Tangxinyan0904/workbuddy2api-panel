@@ -497,10 +497,13 @@ func main() {
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
 		RescueToday:      server.RescueToday,
-		Version:          appVersion,
-		Updater:          updateManager,
-		PollIntervalSec:  cfg.Panel.PollIntervalSec,
-		Live:             live,
+		TestAccount: func(ctx context.Context, uid, model, prompt string) (server.AccountTestResult, error) {
+			return gw.TestAccount(ctx, uid, model, prompt)
+		},
+		Version:         appVersion,
+		Updater:         updateManager,
+		PollIntervalSec: cfg.Panel.PollIntervalSec,
+		Live:            live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),

@@ -97,7 +97,7 @@ func TestOverviewExposesPausedFlag(t *testing.T) {
 }
 
 // TestAppJSAccountRowPausedBadgeAndButton 面板账号行必须把 paused 渲染成
-// 「已暂停选号」标签 + 「恢复选号」按钮，正常号则是「暂停选号」按钮。
+// 「已暂停选号」标签 + 「恢复选号」按钮，正常号则是「测试」按钮。
 //
 // 为什么值得一测：s.paused 拼错/字段名漂移时前端会静默退回「可用」+「禁用」，
 // 后端全绿而功能在界面上不存在（本仓踩过一次同类的静默渲染回归）。
@@ -145,9 +145,10 @@ const base = { uid: 'u1', nickname: 'A', credits: 100, credits_total: 100, succe
 ctx.renderAccounts([Object.assign({}, base, { paused: true })]);
 assert.ok(tb.innerHTML.includes('已暂停选号'), 'paused 行应显示已暂停选号: ' + tb.innerHTML);
 assert.ok(tb.innerHTML.includes('data-a="resume"'), 'paused 行应给「恢复选号」按钮: ' + tb.innerHTML);
-assert.ok(!tb.innerHTML.includes('data-a="pause"'), 'paused 行不该再出现「暂停选号」按钮');
+assert.ok(!tb.innerHTML.includes('data-a="test"'), 'paused 行应先恢复选号才能测试');
 ctx.renderAccounts([base]);
-assert.ok(tb.innerHTML.includes('data-a="pause"'), '正常行应有「暂停选号」按钮: ' + tb.innerHTML);
+assert.ok(tb.innerHTML.includes('data-a="test"'), '正常行应有「测试」按钮: ' + tb.innerHTML);
+assert.ok(!tb.innerHTML.includes('data-a="pause"'), '正常行的「暂停选号」应已替换');
 assert.ok(tb.innerHTML.includes('data-a="disable"'), '正常行仍应有「禁用」按钮');
 assert.ok(!tb.innerHTML.includes('已暂停选号'), '正常行不该出现已暂停选号');
 ctx.renderAccounts([Object.assign({}, base, { disabled: true, paused: false })]);

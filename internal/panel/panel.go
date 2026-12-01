@@ -11,6 +11,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -34,6 +35,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
+	"github.com/misakano7545/workbuddy2api-panel/internal/server"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
@@ -77,6 +79,8 @@ type Config struct {
 	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
 	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
 	RescueToday func() map[string]int
+	// TestAccount runs a single chat request on the selected account.
+	TestAccount func(ctx context.Context, uid, model, prompt string) (server.AccountTestResult, error)
 
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
@@ -316,6 +320,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/model_limits/export", p.modelLimitsExport)
 	// 封禁账号探活：只读探测上游是否已解封，不 revive、不参与选号。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/probe_ban", p.accountProbeBan)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.accountTestRequest)
+	p.mux.HandleFunc("POST /panel/api/accounts/purge-banned", p.accountsPurgeBanned)
 	p.mux.HandleFunc("POST /panel/api/login/start", p.loginStart)
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPoll)
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)

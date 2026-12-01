@@ -402,15 +402,15 @@ display:none，不补就比「账号」列左 3px。 */
    导致 vertical-align:middle 失效（按钮整体偏上、行线不齐）。这里强制恢复
    table-cell，让该列和其他列一样参与行高与垂直居中；按钮排列交给内层 .acts-inner。 */
 td.acts { display: table-cell; vertical-align: middle; text-align: right; }
-/* 账号池操作列：每个动作占固定槽位（签到 / 余额 / 任务 / 探活 / 选号 / 禁用 / 备注 / 移除），
-   缺哪个留空槽。否则「解冻 / 暂停选号 / 恢复选号」互斥会改变按钮个数，整列左右错位。
+/* 账号池操作列：每个动作占固定槽位（签到 / 余额 / 任务 / 探活 / 测试 / 禁用 / 备注 / 移除），
+   测试、解冻和恢复选号共用一槽，缺哪个动作则留空槽，避免整列左右错位。
    分列放在内层 div：td 保持 table-cell，vertical-align:middle 才继续生效
    （直接给 td 设 display:grid 会退出表格布局，按钮变顶对齐）。 */
 .acts-inner { display: grid; grid-template-columns: repeat(3, 54px) 68px repeat(3, 54px); gap: 5px; justify-content: end; align-items: center; }
 /* 「探活」只在整表有冻结账号时才渲染；没有就整列不占位 —— 否则 29 行每行都在
-   「任务」和「暂停选号」之间空出一条 64px 的缝（用户反馈「中间留白难受」）。 */
+   「任务」和「测试」之间空出一条 64px 的缝（用户反馈「中间留白难受」）。 */
 .acts-inner.with-probe { grid-template-columns: repeat(4, 54px) 68px repeat(3, 54px); }
-/* 统一盒模型：primary 与 ghost 的边框/行高不同会让「解冻」行比「暂停选号」行高 2~3px，
+/* 统一盒模型：primary 与 ghost 的边框/行高不同会让「解冻」行比「测试」行高 2~3px，
    行线因此参差。固定高度 + border-box 后每行等高、按钮底边对齐。 */
 .acts-inner button { width: 100%; height: 26px; box-sizing: border-box; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 
@@ -1185,6 +1185,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button type="button" data-realm="cn">国内版<span class="cnt" id="accCntCn">0</span></button>
             <button type="button" data-realm="global">国际版<span class="cnt" id="accCntGlobal">0</span></button>
           </span>
+          <button type="button" class="xs danger" id="btnPurgeBanned" title="删除所选版本中已确认封禁的账号">删除已封禁账号</button>
           <span class="grow"></span>
           <span class="note" id="accNote"></span>
           <!-- 分组筛选（issue #159）：账号的分组标签是服务端字段，这里只做筛选；
@@ -1201,6 +1202,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <button class="xs" id="btnTravelAll">旅行巡检</button>
           <button class="xs" id="btnActivityAll">活跃上报</button>
           <button class="xs" id="btnKeepaliveAll">全部保活</button>
+          <button type="button" class="xs" id="btnAccountTestSettings">测试设置</button>
         </header>
         <div class="tbl-wrap">
         <table class="acc">
@@ -1873,7 +1875,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <div class="hr"></div>
             <div class="switch"><span class="lb">保号任务覆盖已禁用账号</span>
               <input type="checkbox" name="include_disabled_in_tasks"></div>
-            <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。<br>若只想让<b>单个</b>账号临时退出选号但保留保号，直接用账号行的「<b>暂停选号</b>」按钮（账号级，无需打开本开关）。</div>
+            <div class="hint">禁用只关选号：打开后已禁用的账号仍会签到 / 活跃上报 / 保活 / 刷新余额（依旧不参与选号）。适合「一次只放开一个账号、用禁用做流量开关」的轮换养号用法，默认关闭。</div>
           </div>
         </div>
 
@@ -2404,6 +2406,24 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <button id="btnEvCtxClose">关闭</button>
     </footer>
   </div>
+</div>
+
+<div class="veil" id="accountTestVeil">
+  <form class="dlg" id="accountTestForm" role="dialog" aria-modal="true" aria-labelledby="accountTestTitle">
+    <header>
+      <h3 id="accountTestTitle">账号测试设置</h3>
+      <div class="hint">点账号行的「测试」时，会用该账号发送一次请求，可能消耗积分。</div>
+    </header>
+    <div class="body">
+      <label class="fld"><span class="lb">测试模型</span><input id="accountTestModel" placeholder="deepseek-v4.1-flash" maxlength="200" autocomplete="off" required></label>
+      <label class="fld"><span class="lb">测试内容</span><input id="accountTestPrompt" placeholder="hi" maxlength="2000" autocomplete="off" required></label>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button type="button" id="btnAccountTestCancel">取消</button>
+      <button type="submit" class="primary">保存</button>
+    </footer>
+  </form>
 </div>
 
 <!-- 账号备注（只写本机 localStorage）与分组（服务端 state.json）；账号池与用量两个视图同步显示 -->

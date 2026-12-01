@@ -15,6 +15,9 @@ import (
 type Pool struct {
 	mu    sync.RWMutex
 	byUID map[string]*entry
+	// authIdentityMu serializes account-test result handling with removal and
+	// credential replacement. If both locks are needed, take this one before mu.
+	authIdentityMu sync.RWMutex
 	// rules 模型规则表（id → 规则）。面板「模型规则」页维护，随 state.json 落盘。
 	rules map[string]ModelRule
 	// parked 被账号目录热重载移出池的条目（uid → 原条目，见 ParkMany）。文件回来时原样复活，
@@ -458,13 +461,15 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		p.mu.RUnlock()
 		return false
 	}
-	limit := p.inFlightLimit(e)
-	p.mu.RUnlock()
+	return e.acquire(p.inFlightLimit(e))
+}
+
+func (e *entry) acquire(limit int) bool {
 	if limit <= 0 {
 		// 不限：计数仍累加（供状态观测），但永不拒绝。
 		e.inFlight.Add(1)
@@ -489,6 +494,10 @@ func (p *Pool) Release(uid string) {
 	if !ok {
 		return
 	}
+	e.release()
+}
+
+func (e *entry) release() {
 	for {
 		cur := e.inFlight.Load()
 		if cur <= 0 {
@@ -510,6 +519,8 @@ func (p *Pool) SetRandomSource(fn func(n int64) int64) {
 
 // Add 加入账号；已存在则保留原状态、更新凭证（upsert 单账号，不影响其他账号）。
 func (p *Pool) Add(a *auth.Auth) {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.upsertLocked(a)
@@ -537,6 +548,8 @@ func (p *Pool) AuthFor(uid string) *auth.Auth {
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。
 // 剔除结果持久化回 state.json，避免已删账号在下次启动时被 load() 复活。
 func (p *Pool) SyncToDir(auths []*auth.Auth) {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	seen := make(map[string]bool, len(auths))
@@ -579,6 +592,8 @@ func (p *Pool) RemoveMany(uids []string) []string {
 	if len(uids) == 0 {
 		return nil
 	}
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var removed []string
@@ -599,6 +614,8 @@ func (p *Pool) RemoveMany(uids []string) []string {
 // （含 FilePath，供调用方删除 auth 文件）；uid 不存在返回 nil。
 // 在途请求的 Release 对已删条目是 no-op，无需等待。
 func (p *Pool) Remove(uid string) *auth.Auth {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -646,6 +663,8 @@ const (
 //
 // 原地更新在 p.mu 之外做：auth 的锁不嵌在池锁里，不引入新的锁序。
 func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	e, ok := p.byUID[a.UID]
 	if !ok {
@@ -664,6 +683,8 @@ func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
 // ParkMany 把账号移出池并暂存其状态（热重载用），只落盘一次；返回实际移出的 uid。
 // 与 RemoveMany 的差别只在暂存：面板手动删除是「不要了」，热重载删除是「文件暂时不见了」。
 func (p *Pool) ParkMany(uids []string) []string {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var removed []string

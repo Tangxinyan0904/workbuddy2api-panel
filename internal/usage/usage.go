@@ -513,11 +513,11 @@ func (a *creditAcc) finish() CreditAgg {
 	return out
 }
 
-// ModelUsage 「域 + 模型」一行：用量、缓存与积分放在一起（面板「模型用量」表）。
+// RealmModelUsage 「域 + 模型」一行：用量、缓存与积分放在一起（面板「模型用量」表）。
 //
 // 与 ByModel 的区别：ByModel 按原始模型名聚合，cn / global 的同名模型会并成一行；
 // 这里按域分开，模型名去掉域前缀（同 CreditByModel 的行键，但不再按倍率细分）。
-type ModelUsage struct {
+type RealmModelUsage struct {
 	Realm string `json:"realm"`
 	Model string `json:"model"`
 	Agg
@@ -539,7 +539,7 @@ type Snapshot struct {
 	FileBytes       int64       `json:"file_bytes"`
 	Since           string      `json:"since,omitempty"`
 	// ByRealmModel 按「域 + 模型」聚合的用量 / 缓存 / 积分行（面板「模型用量」表）。
-	ByRealmModel []ModelUsage `json:"by_realm_model"`
+	ByRealmModel []RealmModelUsage `json:"by_realm_model"`
 	// LastError/FailedFlushes 落盘健康观测：失败计数与最近一次错误（面板可显示
 	// 「用量文件已 N 轮没写成功」）；零值省略，健康时不出现。
 	LastError     string `json:"last_error,omitempty"`
@@ -792,7 +792,7 @@ func (r *Recorder) SnapshotWindow(w Window, nicks map[string]string, currentRate
 	dataStart, _ := bucketTime(since) // since 为空（无数据）时解析失败，留零值
 	snap.WindowHours = windowHours(from, to, dataStart, time.Now())
 	for rm, acc := range realmModelAgg {
-		row := ModelUsage{Realm: rm[0], Model: rm[1], Agg: acc.finish()}
+		row := RealmModelUsage{Realm: rm[0], Model: rm[1], Agg: acc.finish()}
 		if row.CreditSamples > 0 && snap.WindowHours > 0 {
 			row.CreditsPerHour = row.Credits / snap.WindowHours
 		}

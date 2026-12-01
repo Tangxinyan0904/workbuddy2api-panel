@@ -19,7 +19,11 @@ func TestSaveLoginAuthReportsNewAccount(t *testing.T) {
 	if isNew, err := e.panel.saveLoginAuth(mk("at1")); err != nil || !isNew {
 		t.Fatalf("首次登录 isNew=%v err=%v want true/nil", isNew, err)
 	}
+	e.pool.Disable("u1", "test disabled")
 	if isNew, err := e.panel.saveLoginAuth(mk("at2")); err != nil || isNew {
 		t.Fatalf("重复登录 isNew=%v err=%v want false/nil", isNew, err)
+	}
+	if st, ok := e.pool.Status("u1"); !ok || st.Disabled {
+		t.Fatalf("新凭证入池后应恢复账号: %+v", st)
 	}
 }

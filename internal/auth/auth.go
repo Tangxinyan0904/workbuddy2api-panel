@@ -25,6 +25,9 @@ import (
 type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
 	mu sync.Mutex
+	// removed prevents a refresh or nickname update holding this pointer from
+	// restoring a credential removed by an operator.
+	removed bool
 
 	AccessToken  string
 	RefreshToken string
@@ -476,6 +479,9 @@ func normalizeExpiresAt(v int64) int64 {
 func (a *Auth) SaveAtomic() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.removed {
+		return errCredentialRemoved
+	}
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return fmt.Errorf("save refused: empty accessToken (uid=%s)", a.UID)
 	}
@@ -599,8 +605,8 @@ func (a *Auth) SaveAtomicRetry() error {
 		if i > 0 {
 			time.Sleep(delay)
 		}
-		if err = a.SaveAtomic(); err == nil {
-			return nil
+		if err = a.SaveAtomic(); err == nil || err == errCredentialRemoved {
+			return err
 		}
 	}
 	return err

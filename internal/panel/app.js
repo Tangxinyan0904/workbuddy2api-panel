@@ -16,6 +16,9 @@ function prefSet(k, v) {
     localStorage.setItem(LS_PREF, JSON.stringify(m));
   } catch (e) { /* 偏好丢失可接受 */ }
 }
+const accountTestDefaults = { model: 'deepseek-v4.1-flash', prompt: 'hi' };
+let accountTestSettings = Object.assign({}, accountTestDefaults, prefGet('accountTest'));
+const accountTestsPending = new Set();
 let remarksCache = null;
 let proxyData = null, proxyPage = 1, proxyLoading = false, proxyEditID = null, proxySettingsDirty = false;
 let theme = localStorage.getItem(LS_THEME) || 'auto';   // auto | light | dark
@@ -353,6 +356,9 @@ function rateLimitMeta(row, now) {
 // 判据按**优先级**匹配：11140/封禁类先判（最严重且处置唯一），再判登录失效。
 function disabledKind(reason) {
   const r = String(reason || '').toLowerCase();
+  if (/^account (?:restricted|banned) by upstream \(11140 request illegal\)/.test(r) || r.includes('未确认封禁')) {
+    return { label: '授权失败', tone: 'warn', action: '未确认封禁，需核对' };
+  }
   if (/11140|banned|restricted|request illegal/.test(r)) {
     return { label: '上游封禁', tone: 'bad', action: '需在官方申诉，revive 无效' };
   }
@@ -741,7 +747,7 @@ function renderAccounts(list) {
                 : (anyFrozen ? '' : null)),
         (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
                 : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
-                            : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + (personal ? '退出选号，但照常签到 / 活跃上报 / 保活 / 刷新余额' : '退出选号，但照常保活 / 刷新额度') + '">暂停选号</button>')),
+                            : '<button class="xs ghost" data-a="test" data-u="' + esc(s.uid) + '" title="用该账号发送一次模型测试请求">测试</button>')),
         (s.disabled ? '' : '<button class="xs ghost" data-a="disable" data-u="' + esc(s.uid) + '">禁用</button>'),
         '<button class="xs ghost" data-a="remark" data-u="' + esc(s.uid) + '" title="给这个账号起个本机备注（只存浏览器）">备注</button>',
         '<button class="xs ghost danger" data-a="remove" data-u="' + esc(s.uid) + '">移除</button>',
@@ -1028,7 +1034,11 @@ $('accBody').addEventListener('click', async ev => {
   // 行内「备注」只开本机编辑器，不打后端接口：提前返回，跳过下面的 disable 与 confirm。
   if (a === 'remark') { openRemarks(u); return; }
   if (a === 'remove' && !confirm('移除账号将删除池状态与 auths/ 下的凭证文件，且不可恢复。确认移除？')) return;
-  if (a === 'disable' && !confirm('禁用后该账号不再参与选号（保号任务默认也跳过），需手动解冻才能恢复。若只是想临时让位、仍要保号，请改用「暂停选号」。确认禁用？')) return;
+  if (a === 'disable' && !confirm('禁用后该账号不再参与选号（保号任务默认也跳过），需手动解冻才能恢复。确认禁用？')) return;
+  if (a === 'test') {
+    if (accountTestsPending.has(u)) return;
+    accountTestsPending.add(u);
+  }
   b.disabled = true;
   try {
     if (a === 'checkin') {
@@ -1059,9 +1069,17 @@ $('accBody').addEventListener('click', async ev => {
     } else if (a === 'disable') {
       await api('accounts/' + encodeURIComponent(u) + '/disable', { method: 'POST' });
       toast('已禁用', 'ok');
-    } else if (a === 'pause') {
-      await api('accounts/' + encodeURIComponent(u) + '/pause', { method: 'POST' });
-      toast('已暂停选号（签到 / 保活照常）', 'ok');
+    } else if (a === 'test') {
+      const r = await api('accounts/' + encodeURIComponent(u) + '/test', {
+        method: 'POST', body: JSON.stringify(accountTestSettings),
+      });
+      const model = r.model || accountTestSettings.model;
+      if (r.ok) {
+        const reply = r.reply ? ' · ' + String(r.reply).slice(0, 100) : '';
+        toast(model + ' 测试成功' + (r.latency_ms > 0 ? ' · ' + r.latency_ms + ' ms' : '') + reply, 'ok');
+      } else {
+        toast(model + ' 测试失败：' + (r.message || '上游未完成请求'), 'warn');
+      }
     } else if (a === 'resume') {
       await api('accounts/' + encodeURIComponent(u) + '/resume', { method: 'POST' });
       toast('已恢复选号', 'ok');
@@ -1073,6 +1091,7 @@ $('accBody').addEventListener('click', async ev => {
     }
   } catch (e) { toast(e.message, 'err'); }
   finally {
+    if (a === 'test') accountTestsPending.delete(u);
     b.disabled = false;
     if (a !== 'tasks') invalidatePackages();
     loadOverview(true);
@@ -1087,6 +1106,55 @@ $('btnKeepaliveAll').onclick = async () => {
   try { await api('keepalive_all', { method: 'POST' }); toast('全部保活已开始，结果见日志', 'ok'); }
   catch (e) { toast(e.message, 'err'); }
 };
+
+function closeAccountTestSettings() {
+  $('accountTestVeil').classList.remove('on');
+  $('btnAccountTestSettings').focus();
+}
+$('btnAccountTestSettings').onclick = () => {
+  $('accountTestModel').value = accountTestSettings.model;
+  $('accountTestPrompt').value = accountTestSettings.prompt;
+  $('accountTestVeil').classList.add('on');
+  $('accountTestModel').focus();
+};
+$('btnAccountTestCancel').onclick = closeAccountTestSettings;
+$('accountTestForm').onkeydown = ev => {
+  if (ev.key === 'Escape') closeAccountTestSettings();
+};
+$('accountTestForm').onsubmit = ev => {
+  ev.preventDefault();
+  const model = $('accountTestModel').value.trim();
+  const prompt = $('accountTestPrompt').value.trim();
+  if (!model || !prompt) { toast('请填写测试模型和内容', 'warn'); return; }
+  accountTestSettings = { model, prompt };
+  prefSet('accountTest', accountTestSettings);
+  closeAccountTestSettings();
+  toast('测试设置已保存', 'ok');
+};
+
+$('btnPurgeBanned').onclick = async () => {
+  const realm = accRealmFilter;
+  const scope = realm === 'cn' ? '国内版' : realm === 'global' ? '国际版' : '全部版本';
+  if (!confirm('删除「' + scope + '」所有分组中已封禁的账号及其凭证文件？此操作不可撤销。')) return;
+  const b = $('btnPurgeBanned');
+  b.disabled = true;
+  try {
+    const query = realm === 'all' ? '' : '?realm=' + encodeURIComponent(realm);
+    const r = await api('accounts/purge-banned' + query, { method: 'POST' });
+    const failures = r.errors || [];
+    if (failures.length) {
+      toast('已删除 ' + r.removed + ' 个封禁账号，另有 ' + failures.length + ' 项需处理：' + failures[0].error, 'warn');
+    } else {
+      toast(r.removed ? '已删除 ' + r.removed + ' 个封禁账号' : '所选版本没有已封禁的账号', 'ok');
+    }
+  } catch (e) { toast(e.message, 'err'); }
+  finally {
+    b.disabled = false;
+    invalidatePackages();
+    loadOverview(true);
+  }
+};
+
 $('btnTravelAll').onclick = async () => {
   try { await api('travel_all', { method: 'POST' }); toast('旅行巡检已开始（含领养链路），结果见日志', 'ok'); }
   catch (e) { toast(e.message, 'err'); }

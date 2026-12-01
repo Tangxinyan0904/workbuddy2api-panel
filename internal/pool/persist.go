@@ -316,6 +316,8 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 // adoptSnapshot 采用 Redis 快照为当前池状态，并置 dirty 让下一次落盘把它物化回本地
 // state.json（否则快照只在内存生效，下次崩溃恢复又回到旧本地文件）。
 func (p *Pool) adoptSnapshot(s snapshot) {
+	p.authIdentityMu.Lock()
+	defer p.authIdentityMu.Unlock()
 	p.mu.Lock()
 	p.applySnapshotLocked(s)
 	p.mu.Unlock()

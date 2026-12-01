@@ -580,7 +580,6 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "save auth: "+saveErr.Error())
 		return
 	}
-	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
 	// 出口随号落定：这次登录用的节点立刻写成该号的固定绑定，下面的注册激活/签到/
 	// 余额刷新以及之后的一切任务都跟着它走。顺序不能挪到这些调用之后——它们本身就
@@ -658,10 +657,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// saveLoginAuth 登录结果落盘并入池，返回登录的是否池里原本没有的号。
-// 落盘与入池在 reloadMu 内，与账号目录热重载串行。「是否新号」必须在 Add 之前判，
-// 否则恒为 false，新号的后台任务永远不启动。
+// saveLoginAuth 登录结果落盘、入池并恢复账号，返回是否新号。
 func (p *Panel) saveLoginAuth(a *auth.Auth) (isNew bool, err error) {
+	return p.savePanelAuth(a, true)
+}
+
+// savePanelAuth 与热重载和账号删除串行化。OAuth 登录恢复之前的禁用状态，
+// 添加 API Key 保留原账号状态。
+func (p *Panel) savePanelAuth(a *auth.Auth, revive bool) (isNew bool, err error) {
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
 	isNew = p.cfg.Pool.AuthByUID(a.UID) == nil
@@ -669,6 +672,9 @@ func (p *Panel) saveLoginAuth(a *auth.Auth) (isNew bool, err error) {
 		return false, err
 	}
 	p.cfg.Pool.Add(a)
+	if revive {
+		p.cfg.Pool.Revive(a.UID)
+	}
 	return isNew, nil
 }
 
