@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +25,7 @@ import (
 type Config struct {
 	Listen    string `json:"listen"`     // "127.0.0.1:7863"（缺省只绑回环）
 	APIKey    string `json:"api_key"`    // 空 = 不鉴权
-	AuthDir   string `json:"auth_dir"`   // ./auths
+	AuthDir   string `json:"auth_dir"`   // %APPDATA%\workbuddy2api（旧目录自动迁移）
 	StateFile string `json:"state_file"` // ./data/state.json
 
 	// DNSServers 出站解析用的 DNS 服务器（空 = 用系统解析器）；也可用 WB2A_DNS 覆盖
@@ -145,9 +148,16 @@ type Config struct {
 		TravelHours    []int `json:"travel_hours"`    // [9,21]
 		ActivityHours  []int `json:"activity_hours"`  // [10]
 		KeepaliveHours []int `json:"keepalive_hours"` // [22]
-		// KeepaliveRefreshWindow 周期 token 保活的临期窗口（如 "168h"=7 天）：排程到点
+		// KeepaliveRefreshWindow 周期 token 保活的临期窗口（如 "720h"=30 天）：排程到点
 		// 的保活只刷新剩余有效期 <= 窗口（或已过期/无 expiry）的凭证；面板手动
-		// 「全部保活」始终全量，不受影响。空 = 默认 "168h"；非法或 <=0 的值 fail fast。
+		// 「全部保活」始终全量，不受影响。空 = 默认 "720h"；非法或 <=0 的值 fail fast。
+		//
+		// 为什么默认是 720h 而不是早期配置示例里的 168h（20261127 issue #296）：
+		// access token 寿命 28 天，而 refresh token 的服务端寿命可能比它更短（实测
+		// 一批号不到 12 天就没法 refresh 了）。窗口 7 天意味着刚登录的号前 21 天
+		// 一次都不会去试 refresh——等它进窗口时才知道早死了，届时只能重登。720h
+		// 覆盖整个 AT 寿命，等价于「每轮保活都刷一遍」；代价是 RT 轮换更频繁、每轮
+		// 请求量=池大小，号多且只想省请求的部署可以显式调小。
 		KeepaliveRefreshWindow string `json:"keepalive_refresh_window"`
 		GrowthHours            []int  `json:"growth_hours"` // [11] 成长任务队列（任务中心待办）自动执行
 		// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/GrowthEnabled 显式禁用开关（缺省 true）。
@@ -319,6 +329,18 @@ type Config struct {
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// LoginBindProxy 加号（OAuth 登录）是否绑定号池出口，缺省 true。
+		//
+		// true = 登录请求本身也从号池里挑一条启用节点出网，账号落盘后写成该号的
+		// 固定绑定；false = 保持旧行为（登录直连，账号未绑定前一切出站按 realm 默认）。
+		//
+		// 为什么值得默认开：登录那一刻 uid 还不存在，绑定表里没有可查的键，旧行为
+		// 必然直连机房 IP；而「先在这个 IP 上注册、之后换成代理用」本身就是风控眼里
+		// 的强关联信号，且事后查不出这号是哪个出口注册的。开着它，加号与后续任务
+		// 走同一条出口。池里没有任何启用节点时仍回落直连（不能让没配代理的部署
+		// 因此加不了号）。热生效（livecfg 快照，取反成 LoginBindOff）。
+		LoginBindProxy bool `json:"login_bind_proxy"`
+
 		// ProxyExitLookup 代理健康探测时经该代理查一次出口画像（国家 / 住宅或机房 / ISP，
 		// proxypool/intel.go），缺省 false，热生效。每个节点每 6 小时一次第三方请求（ip-api 免费档仅明文 HTTP）。
 		ProxyExitLookup bool `json:"proxy_exit_lookup"`
@@ -331,6 +353,26 @@ type Config struct {
 		// 关闭时端点仍在，但回 403 embeddings_disabled（而不是 404：让调用方看得出
 		// 「功能存在、只是没开」，不用去猜路径拼错）。
 		EmbeddingsEnabled bool `json:"embeddings_enabled"`
+
+		// TTSEnabled / ASREnabled 官方语音端点（/v1/audio/speech、/v1/audio/transcriptions）
+		// 的总开关，缺省 false。
+		//
+		// 为什么默认关：这两个端点是官方独立端点、不在 /v1/models 目录里，协议来自官方桌面端包的静态反查（issue #277：
+		// POST /v2/audio/speech 的 SSE + PCM、POST /agenttool/v1/asr 的 multipart），
+		// 没有真机抓包对照过，也还没人验证过不同账号/套餐是否都能用。关闭时端点仍在，
+		// 回 403（不是 404），打开开关即热生效。
+		TTSEnabled bool `json:"tts_enabled"`
+		ASREnabled bool `json:"asr_enabled"`
+
+		// NarrationEnabled 预告式收尾救援的总开关（「……：」「我将…」这类停在半句上就
+		// 结束的回复，网关补发一次续写），缺省 true。
+		//
+		// 为什么终于给了开关（issue #273 第二条评论）：这条救援是往对话里插一条 user
+		// 消息再打一次上游，agent 类客户端分辨不出它与真实用户输入的区别——实测被当成
+		// 用户授权执行了 9 分钟工具调用，且客户端历史里完全查不到这条。默认开启是因为
+		// issue #245 的长会话断写确实靠它；不需要的部署关掉即可，关后行为回到「模型说停
+		// 就停」，同一请求不再多付一次整段 prompt。热生效（livecfg 快照）。
+		NarrationEnabled bool `json:"narration_enabled"`
 
 		// BusyRetry 6020/6021 渠道排队时，先在网关内按上游 retry_after 等一轮再试一次，
 		// 避免把「等 40 秒就好」的排队当成不可重试错误甩给客户端（默认 true）。
@@ -395,6 +437,21 @@ type Config struct {
 		// 面板保存后经 livecfg 热生效，无需重启。
 		Aliases []string `json:"aliases"`
 	} `json:"models"`
+
+	// Security 入站访问控制（issue #244）。
+	Security struct {
+		// IPBlacklist 拒绝的客户端 IP / CIDR 列表（一条一项，裸 IP 或 1.2.3.0/24）。
+		// 命中即在入口回 403 ip_blocked，**不选号、不进请求日志**——被拦的扫描流量
+		// 不该在面板里继续刷屏。/healthz 与 /panel/ 豁免：策略配错时不能让探活失败
+		// 触发重启，也不能把运维自己关在门外（改回来只能面板或登机）。
+		//
+		// 判定用的客户端 IP：直连对端是回环/私网时信 X-Forwarded-For 首段（反代
+		// 同机或同私网——Caddy 反代、Docker 桥接都属这类），否则用 TCP 对端地址。
+		// 反向代价：反代在**公网另一端**（跨机器 nginx/CDN 直连网关端口）时，看到的
+		// 是反代地址，拉黑会连坐它；那种部署要把网关端口收回内网，或改用反代侧封禁。
+		// 面板保存后经 livecfg 热生效，无需重启。
+		IPBlacklist []string `json:"ip_blacklist"`
+	} `json:"security"`
 
 	// Thinking 网关思考档位策略（issue #18 / #21）。网关按模型声明的
 	// supportedEfforts 解析目标档：缺档时补默认档，可按开关以网关优先改写客户端
@@ -511,6 +568,12 @@ type Config struct {
 		// CreditFloorMaxRate 放行（让便宜新模型跑出第一笔账本），更高的仍拦。
 		// 签到回血越过 floor 自动恢复。默认 0 = 关闭；负值钳 0。
 		CreditFloor int64 `json:"credit_floor"`
+		// ModelQuotaSkipPercent 上游 usage.quota 的「该模型 24h 窗口已用百分比」阈值
+		// （#305）。达到就把该 (账号, 模型) 停车到这个窗口的重置时刻，不必先撞 6004。
+		// 0 = 关闭（默认，行为与旧版一致）；负数钳 0，>100 钳 100。
+		// 只对上游下发 usage.quota 的模型生效（免费/促销档 `-free` 那类），付费档没有该
+		// 字段。percent 是整数粒度，且 shared_models 非空时只停当前模型。
+		ModelQuotaSkipPercent int `json:"model_quota_skip_percent"`
 		// CreditFloorMaxRate 保底兜底允许的目录倍率上限（issue #30 / PR #2）。
 		// 0.2 = 便宜模型（x0.11 这类）在触底号上放行入账，x1.62 这类仍按收费拦。
 		// 0 = 严格模式（任何已知正倍率都拦）；负值钳 0。面板「积分保底」档位旁可改。
@@ -584,7 +647,7 @@ type Config struct {
 	BalanceRefreshInterval time.Duration `json:"-"` // 0 = 不启动（enabled=false）
 	TaskSweepInterval      time.Duration `json:"-"` // 0 = 不启动（task_sweep_enabled=false）
 	ExpiringSoonDur        time.Duration `json:"-"`
-	// KeepaliveRefreshWindowDur 解析后的周期保活临期窗口；空回落 168h，<=0 报错。
+	// KeepaliveRefreshWindowDur 解析后的周期保活临期窗口；空回落 720h，<=0 报错。
 	KeepaliveRefreshWindowDur time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
@@ -600,6 +663,165 @@ type Config struct {
 	ReloadIntervalDur time.Duration `json:"-"`
 }
 
+const legacyDefaultAuthDir = "./auths"
+
+// userConfigRoot 是 Windows 的 %APPDATA%、Linux 的 XDG 配置目录、macOS 的
+// Application Support。日志和账号凭证都挂在它下面的 workbuddy2api/ 中。
+func userConfigRoot() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
+// workbuddyConfigDir 是用户数据的统一根目录：Windows 下即 %APPDATA%\workbuddy2api。
+func workbuddyConfigDir() string {
+	dir := userConfigRoot()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "workbuddy2api")
+}
+
+// authDirDesktopGOOS 决定「用户配置目录」这套桌面布局是否生效：只有 Windows 桌面包
+// 需要它（双击 exe、%APPDATA%）。容器 / systemd 部署的凭证必须留在显式挂载、可备份的
+// 程序目录——挪进 $XDG_CONFIG_HOME 会让面板新加的号落在一个不在卷上的家目录里，
+// 容器重建即丢，而旧挂载目录又被同名文件挡住不再生效。测试用它验 Windows 分支。
+var authDirDesktopGOOS = runtime.GOOS
+
+// defaultAuthDir 桌面（Windows）把账号文件平铺进统一根目录；其余平台保持 ./auths。
+func defaultAuthDir() string {
+	if authDirDesktopGOOS != "windows" {
+		return legacyDefaultAuthDir
+	}
+	if dir := workbuddyConfigDir(); dir != "" {
+		return dir
+	}
+	return legacyDefaultAuthDir
+}
+
+// legacyUserAuthDir 是上一版短暂用过的 %APPDATA%\auths，仍要兼容迁移。
+func legacyUserAuthDir() string {
+	dir := userConfigRoot()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "auths")
+}
+
+// legacyNestedAuthDir 是上一版短暂用过的 %APPDATA%\workbuddy2api\auths。
+func legacyNestedAuthDir() string {
+	dir := workbuddyConfigDir()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "auths")
+}
+
+type authMigration struct {
+	found  int
+	failed int
+}
+
+// migrateAuthFiles 把一个旧目录里的 workbuddy-*.json 复制到新目录。
+// 同名文件已存在时保留新文件，不覆盖用户当前在用的凭证。
+// 只要有旧账号没迁成功就记 failed，调用方据此拒绝切换 AUTH_DIR。
+func migrateAuthFiles(src, dst string) authMigration {
+	if src == "" || dst == "" || filepath.Clean(src) == filepath.Clean(dst) {
+		return authMigration{}
+	}
+	matches, err := filepath.Glob(filepath.Join(src, "workbuddy*.json"))
+	if err != nil {
+		return authMigration{}
+	}
+	files := make([]string, 0, len(matches))
+	for _, file := range matches {
+		if st, err := os.Stat(file); err == nil && !st.IsDir() {
+			files = append(files, file)
+		}
+	}
+	if len(files) == 0 {
+		return authMigration{}
+	}
+	result := authMigration{found: len(files)}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		log.Printf("WARN: 创建用户账号目录 %s 失败: %v", dst, err)
+		result.failed = len(files)
+		return result
+	}
+	copied := 0
+	for _, file := range files {
+		target := filepath.Join(dst, filepath.Base(file))
+		if _, err := os.Stat(target); err == nil {
+			continue
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			log.Printf("WARN: 读取旧账号文件 %s 失败: %v", file, err)
+			result.failed++
+			continue
+		}
+		if err := safefile.Write(target, raw, 0o600); err != nil {
+			log.Printf("WARN: 迁移账号文件到 %s 失败: %v", target, err)
+			result.failed++
+			continue
+		}
+		copied++
+	}
+	if copied > 0 {
+		log.Printf("账号目录已从 %s 迁移 %d 个文件到 %s（原文件保留）", src, copied, dst)
+	}
+	return result
+}
+
+// migrateLegacyAuths 兼容程序目录 ./auths、%APPDATA%\auths 以及
+// %APPDATA%\workbuddy2api\auths 三个旧位置。
+func migrateLegacyAuths(dst string) authMigration {
+	if os.Getenv("WB2A_NO_AUTH_MIGRATION") != "" {
+		return authMigration{}
+	}
+	var total authMigration
+	for _, src := range []string{legacyDefaultAuthDir, legacyUserAuthDir(), legacyNestedAuthDir()} {
+		r := migrateAuthFiles(src, dst)
+		total.found += r.found
+		total.failed += r.failed
+	}
+	return total
+}
+
+// applyAuthDirDefault 把旧默认目录升级到 %APPDATA%\workbuddy2api。
+// 显式配置或 WB2A_AUTH_DIR 覆盖的值一律不动。迁移失败时保持原 AuthDir，
+// 避免旧目录里的账号因为新目录不可写而整池消失。
+func applyAuthDirDefault(c *Config) {
+	if os.Getenv("WB2A_AUTH_DIR") != "" {
+		return
+	}
+	if authDirDesktopGOOS != "windows" {
+		return
+	}
+	dst := defaultAuthDir()
+	legacyUser := legacyUserAuthDir()
+	legacyNested := legacyNestedAuthDir()
+	if filepath.Clean(c.AuthDir) != filepath.Clean(legacyDefaultAuthDir) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(legacyUser) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(legacyNested) &&
+		filepath.Clean(c.AuthDir) != filepath.Clean(dst) {
+		return
+	}
+	migration := migrateLegacyAuths(dst)
+	if migration.failed > 0 {
+		log.Printf("WARN: %d 个旧账号未能迁移到 %s，保持 auth_dir=%s 避免号池变空",
+			migration.failed, dst, c.AuthDir)
+		return
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		log.Printf("WARN: 用户账号目录 %s 不可用: %v，保持 auth_dir=%s", dst, err, c.AuthDir)
+		return
+	}
+	c.AuthDir = dst
+}
+
 // Default 默认配置。
 func Default() *Config {
 	c := &Config{
@@ -607,7 +829,7 @@ func Default() *Config {
 		// 组合。要对外先过反代（nginx/caddy），确需直连再显式改 0.0.0.0:7863。
 		Listen:    "127.0.0.1:7863",
 		APIKey:    "",
-		AuthDir:   "./auths",
+		AuthDir:   defaultAuthDir(),
 		StateFile: "./data/state.json",
 	}
 	c.Cooldown.SoftRate = "600s"
@@ -635,7 +857,7 @@ func Default() *Config {
 	c.Schedule.ActivityHours = []int{10}
 	c.Schedule.KeepaliveHours = []int{22}
 	// 周期保活临期窗口默认 7 天：排程保活只刷新一周内到期的凭证，其余账号不动。
-	c.Schedule.KeepaliveRefreshWindow = "168h"
+	c.Schedule.KeepaliveRefreshWindow = "720h"
 	c.Schedule.GrowthHours = []int{11}
 	// 开关「缺省 true」靠这几行实现：Load 先取 Default() 再 json.Unmarshal 覆盖，
 	// 键缺席（或为 null）时字段原样保留 true，只有显式 false 才关。
@@ -662,6 +884,12 @@ func Default() *Config {
 	// 缺省等一轮（60s 上限），避免把上游明说「40 秒后再来」的排队秒变成客户端可见失败。
 	c.Features.BusyRetry = true
 	c.Features.BusyWaitSeconds = 60
+	// 预告式收尾救援缺省开启（issue #245 的长会话断写靠它）；agent 客户端可关（#273）。
+	c.Features.NarrationEnabled = true
+	// 加号绑定号池出口缺省开启：登录也走代理，落盘后钉成该号的固定绑定。
+	// 显式 false 回到「登录直连」，供出口不支持登录域名的部署（如只放行 workbuddy.cn
+	// 的线路登录 codebuddy.ai 站点会 503）按需关掉。
+	c.Features.LoginBindProxy = true
 	// 3D 临时凭证自动签发缺省 true：打开 three_d_enabled 即开箱可用，无须手工收集
 	// ck_t_。显式 false 退回「只用手工凭证表」。
 	c.Features.ThreeDAutoToken = true
@@ -732,6 +960,7 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	applyEnv(c)
+	applyAuthDirDefault(c)
 	if err := c.normalize(); err != nil {
 		return nil, err
 	}
@@ -767,7 +996,8 @@ func WriteDefault(path string) (string, error) {
 	key := "sk-" + base64.RawURLEncoding.EncodeToString(raw)
 	c := Default()
 	c.APIKey = key
-	_ = c.normalize() // Default() 全合法，normalize 仅补齐 header/idle 超时的展示值
+	migrateLegacyAuths(c.AuthDir) // 删掉旧 config 后重建也别把老账号丢在程序目录
+	_ = c.normalize()             // Default() 全合法，normalize 仅补齐 header/idle 超时的展示值
 	out, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal config: %w", err)
@@ -1025,8 +1255,24 @@ func splitCSV(raw string) []string {
 
 func (c *Config) normalize() error {
 	var err error
+	if strings.TrimSpace(c.AuthDir) == "" {
+		c.AuthDir = defaultAuthDir()
+	}
 	if err = c.normalizeThinking(); err != nil {
 		return err
+	}
+	// 入站黑名单逐项校验（issue #244）：写错的条目静默跳过等于假安全——运维以为
+	// 封了，实际一条没生效。宁可保存时就 400 点名第几项。
+	for i, entry := range c.Security.IPBlacklist {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(s); err != nil {
+			if _, aerr := netip.ParseAddr(s); aerr != nil {
+				return fmt.Errorf("security.ip_blacklist 第 %d 项 %q 不是合法 IP 或 CIDR", i+1, s)
+			}
+		}
 	}
 	if c.Panel.PackageDetailLimit <= 0 {
 		c.Panel.PackageDetailLimit = 5
@@ -1276,17 +1522,17 @@ func (c *Config) normalize() error {
 	if len(c.Schedule.KeepaliveHours) == 0 {
 		c.Schedule.KeepaliveHours = []int{22}
 	}
-	// 周期保活临期窗口：空回落默认 168h（Default 已置，兜底显式 ""）；非法值
+	// 周期保活临期窗口：空回落默认 720h（Default 已置，兜底显式 ""）；非法值
 	// fail fast（拼写错误静默吞掉等于窗口变 0 → 全量刷新，违背本字段意图）；
 	// <=0 无合理语义（0/负值想全量应直接删键），报错。
 	if c.Schedule.KeepaliveRefreshWindow == "" {
-		c.Schedule.KeepaliveRefreshWindow = "168h"
+		c.Schedule.KeepaliveRefreshWindow = "720h"
 	}
 	if c.KeepaliveRefreshWindowDur, err = time.ParseDuration(c.Schedule.KeepaliveRefreshWindow); err != nil {
 		return fmt.Errorf("schedule.keepalive_refresh_window: %w", err)
 	}
 	if c.KeepaliveRefreshWindowDur <= 0 {
-		return fmt.Errorf("schedule.keepalive_refresh_window: %q 必须为正时长（如 168h）", c.Schedule.KeepaliveRefreshWindow)
+		return fmt.Errorf("schedule.keepalive_refresh_window: %q 必须为正时长（如 720h）", c.Schedule.KeepaliveRefreshWindow)
 	}
 	if len(c.Schedule.GrowthHours) == 0 {
 		c.Schedule.GrowthHours = []int{11}

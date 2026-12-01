@@ -209,7 +209,9 @@ func (h *Handler) mcpCallTool(ctx context.Context, params json.RawMessage) (any,
 	case "edit_image":
 		return h.mcpProxyCall(ctx, args, "/v1/images/edits", func(w http.ResponseWriter, r *http.Request) { h.images(w, r, true) })
 	case "generate_video":
-		return h.mcpProxyCall(ctx, args, "/v1/videos/generations", h.videos)
+		// 工具描述与 initialize 说明都承诺「默认阻塞等到出片」，而 REST 侧缺省已改成立刻回
+		// task_id（见 videoWait）：这里补一次 wait=true，别让两边的默认值分叉。
+		return h.mcpProxyCall(ctx, mcpVideoArgs(args), "/v1/videos/generations", h.videos)
 	case "get_video_task":
 		return h.mcpVideoTask(ctx, args)
 	case "generate_3d":
@@ -257,6 +259,22 @@ func (h *Handler) mcpProxyCall(ctx context.Context, args map[string]any, path st
 		"structuredContent": parsed,
 		"isError":           false,
 	}, nil
+}
+
+// mcpVideoArgs 给没写 wait 的 generate_video 调用补上 wait=true。
+//
+// 调用方显式给 wait:false 时原样放过：那是要 task_id 自己轮询。不就地改 map，避免调用方复用
+// 同一份参数时被悄悄改语义。
+func mcpVideoArgs(args map[string]any) map[string]any {
+	if _, ok := args["wait"]; ok {
+		return args
+	}
+	out := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		out[k] = v
+	}
+	out["wait"] = true
+	return out
 }
 
 func (h *Handler) mcpThreeDTask(ctx context.Context, args map[string]any) (any, *mcpRPCError) {
@@ -465,6 +483,19 @@ func (h *Handler) mcpTools() []map[string]any {
 						"description": "图生视频的首帧：公网图片 URL 或 data URL；给了就是 image-to-video",
 					},
 					"last_image": map[string]any{"type": "string", "description": "尾帧图（首尾帧模式，可选）"},
+					"reference_images": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "参考图 URL 数组（风格/主体参考）。上游自己拉图，必须是它取得到的公网 CDN/OSS——githubusercontent 这类挡机房的域名会回 2013 media url unreachable",
+					},
+					"reference_videos": map[string]any{
+						"type": "array", "items": map[string]any{"type": "string"},
+						"description": "参考视频 URL 数组（动作/运镜参考），同上必须是上游取得到的公网地址",
+					},
+					"reference_audios": map[string]any{
+						"type": "array", "items": map[string]any{"type": "string"},
+						"description": "参考音频 URL 数组（配乐/音色参考），同上必须是上游取得到的公网地址",
+					},
 					"model": map[string]any{
 						"type":        "string",
 						"description": "cn:minimax-video-h3（默认、快）或 cn:kling-video-v3（慢、贵）",

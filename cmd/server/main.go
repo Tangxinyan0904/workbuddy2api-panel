@@ -87,6 +87,7 @@ func stateSibling(stateFile, name string) string {
 }
 
 func main() {
+	prepareDesktopUI()
 	if handled, err := updater.HandleSelfUpdate(os.Args); handled {
 		if err != nil {
 			log.Printf("[updater] %v", err)
@@ -155,7 +156,8 @@ func main() {
 	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
 	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底兜底的目录倍率上限（0 = 严格模式）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
-	p.SetReserveCredits(*cfg.Pool.ReserveCredits) // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
+	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent) // 模型 24h 窗口已用百分比阈值（0 = 关闭）
+	p.SetReserveCredits(*cfg.Pool.ReserveCredits)              // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
@@ -397,7 +399,7 @@ func main() {
 		log.Printf("保号任务覆盖禁用账号（schedule.include_disabled_in_tasks=true）：禁用号仍签到 / 活跃 / 保活 / 刷新余额，但不参与选号")
 	}
 
-	// 管理面板日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
+	// 控制台日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
 	// 面板环形缓冲，供 /panel/api/logs 读取；控制台输出行为完全不变。
 	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
 	// 模型白名单（issue #68）：启动时归一化一次，快照只读持有。
@@ -407,6 +409,10 @@ func main() {
 		SoftCooldown:          cfg.SoftRateDur,
 		SanitizeFingerprints:  cfg.Features.SanitizeBlacklistFingerprints,
 		EmbeddingsEnabled:     cfg.Features.EmbeddingsEnabled,
+		TTSEnabled:            cfg.Features.TTSEnabled,
+		ASREnabled:            cfg.Features.ASREnabled,
+		NarrationOff:          !cfg.Features.NarrationEnabled,
+		LoginBindOff:          !cfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: cfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
 		RecordClientInfo:      cfg.Logging.RequestClientInfo,
@@ -416,6 +422,8 @@ func main() {
 		AllowedModels:    allowedModels,
 		AllowlistEnabled: allowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
+		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
+		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
 		ModelFallback: cfg.Pool.ModelFallback,
 		// 思考档位策略镜像：面板「模型与档位」页的「网关档位」列据此显示当前生效值。
@@ -432,6 +440,11 @@ func main() {
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+
+	// 模型限流映射 tracker：面板与网关共用**同一个实例**——面板改完策略，网关下一次判定
+	// 就按新策略走；两边各建一个会出现「面板说已超额、请求照样放行」。
+	// 策略文件与 state.json 同目录（<数据目录>/model_limits.json），随数据目录搬移。
+	modelLimits := newModelLimitsTracker(p, up, rec, live, cfg.StateFile)
 
 	// 请求指标始终启用；JSONL 归档只写脱敏元数据，写盘失败不影响聊天请求。
 	requestLog := reqlog.New(reqlog.Config{
@@ -473,6 +486,8 @@ func main() {
 		Scheduler:  sch,
 		// 降级路由表：面板据此在限流提示里标注「已路由至 <等价模型>」。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
+		// 模型限流映射 tracker（与网关共用同一个实例）。
+		ModelLimits: modelLimits,
 		// 余额趋势采样记录器：nil 时该视图返回 501。
 		Balance: bal,
 		// 后台任务的自动触发开关与成长任务排程共用热配置（schedule.growth_enabled）。
@@ -481,6 +496,7 @@ func main() {
 		APIKey:           cfg.APIKey,
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
+		RescueToday:      server.RescueToday,
 		Version:          appVersion,
 		Updater:          updateManager,
 		PollIntervalSec:  cfg.Panel.PollIntervalSec,
@@ -538,7 +554,7 @@ func main() {
 	}
 	// 日志落盘在 Ring 的后台 goroutine 里做：退出前把排队的行写完（先于上面的 panelLogs.Close 执行）。
 	defer pn.Logs().Flush()
-	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
+	log.SetOutput(io.MultiWriter(desktopLogTargets(pn.Logs())...))
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 	// 成长任务队列排程的执行体在面板（队列逻辑唯一实现）：注入回调，避免 scheduler → panel 循环依赖。
 	sch.SetGrowthRunner(pn.RunGrowthQueueNow)
@@ -579,7 +595,9 @@ func main() {
 		PromptMode:   cfg.Prompt.Mode,
 		// 模型降级路由表：读 live 快照（支持面板热更，改完即生效、无需重启）。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
-		PromptText:    cfg.PromptText,
+		// 模型限流映射 tracker：本地强制（选号前判定）与降级链都走它（nil = 未启用）。
+		ModelLimits: modelLimits,
+		PromptText:  cfg.PromptText,
 		// 来源记录开关经 livecfg 热生效；此处同时填静态字段，供 Live 为 nil 的
 		// 裸用/测试路径拿到同一缺省值。
 		RecordClientInfo: cfg.Logging.RequestClientInfo,
@@ -592,7 +610,9 @@ func main() {
 		// 模型白名单原始条目（issue #68）；同上，运行期以 livecfg 快照为准。
 		ModelsAllowed: cfg.Models.Allowed,
 		// 模型映射原始条目（issue #30）；同上，运行期以 livecfg 快照为准。
-		ModelsAliases:  cfg.Models.Aliases,
+		ModelsAliases: cfg.Models.Aliases,
+		// 入站 IP 黑名单原始条目（security.ip_blacklist，issue #244）；同上。
+		IPBlacklist:    cfg.Security.IPBlacklist,
 		AdminEnabled:   cfg.Admin.Enabled,
 		MetricsEnabled: cfg.Metrics.Enabled,
 		// 3D 开关的静态回退（运行期以 livecfg 快照为准，热生效）。
@@ -615,6 +635,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 模型限流映射 tracker 的后台刷新（重算额度快照、落盘策略）挂在服务生命周期上：
+	// ctx 一取消就停，不留孤儿 goroutine。
+	modelLimits.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
 	go func() {
@@ -713,11 +736,17 @@ func main() {
 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
 		IdleTimeout: 120 * time.Second,
 	}
+	// 先显式监听再启动桌面入口，保证托盘/自动打开控制台时端口已经可用。
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		p.Flush()
+		log.Fatalf("http listen: %v", err)
+	}
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
-		p.Flush() // 信号触发：先落盘再做优雅停机
+		p.Flush() // 信号或托盘退出：先落盘再做优雅停机
 		// 在途请求排干窗口可配（server.shutdown_timeout，缺省 30s）：长流式 SSE
 		// 合法时长可达分钟级，固定 5s 必然把在途请求掐成连接重置；超时不再静默。
 		shutdownTimeout := cfg.ShutdownTimeoutDur
@@ -735,7 +764,9 @@ func main() {
 		log.Printf("WARN: %s", warn)
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + "/panel/"
+	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec))
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		p.Flush() // 监听失败时信号路径不会跑：这里同样兜底落盘再退
 		log.Fatalf("http: %v", err)
 	}
@@ -785,11 +816,46 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	}
 }
 
+// desktopStatsFor 生成托盘菜单的实时统计行。积分口径与面板顶部卡片一致
+// （Pool.List 的 credits / credits_total 求和），今日消耗取 usage 的实测 credit，
+// 与用量页「今天」筛选同源；没有 credit 样本时显示破折号而不是伪造的 0。
+func desktopStatsFor(p *pool.Pool, rec *usage.Recorder) desktopStatsFunc {
+	return func() desktopStats {
+		var remaining, total int64
+		for _, s := range p.List() {
+			remaining += s.Credits
+			total += s.CreditsTotal
+		}
+		credits := fmt.Sprintf("%d", remaining)
+		if total > 0 {
+			credits = fmt.Sprintf("%d / %d", remaining, total)
+		}
+
+		today := "—"
+		if rec != nil {
+			now := time.Now()
+			from := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+			snap := rec.SnapshotWindow(usage.Window{From: from}, nil, nil)
+			if snap.Totals.CreditSamples > 0 {
+				today = strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", snap.Totals.Credits), "0"), ".")
+				if today == "" {
+					today = "0"
+				}
+			}
+		}
+
+		return desktopStats{
+			CreditsLine: "积分剩余/总额：" + credits,
+			TodayLine:   "今日消耗积分：" + today,
+		}
+	}
+}
+
 // listenBanner 组装启动横幅。api_key 的来源必须写明（issue #155：改了 config.json 却不
 // 生效，旧日志只写 api_key=true，看不出是 WB2A_API_KEY 覆盖了文件还是改错了文件），
 // 密钥本身只出掩码。path 传「实际加载的那份」，退回默认时传空。
 func listenBanner(listen, path, key string) string {
-	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，管理面板 http://127.0.0.1%s/panel/",
+	return fmt.Sprintf("workbuddy2api listening on %s (api_key=%s, 来源 %s)，控制台 http://127.0.0.1%s/panel/",
 		listen, maskSecret(key), apiKeySource(path), panelListenPath(listen))
 }
 
@@ -982,6 +1048,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		SoftCooldown:          newCfg.SoftRateDur,
 		SanitizeFingerprints:  newCfg.Features.SanitizeBlacklistFingerprints,
 		EmbeddingsEnabled:     newCfg.Features.EmbeddingsEnabled,
+		TTSEnabled:            newCfg.Features.TTSEnabled,
+		ASREnabled:            newCfg.Features.ASREnabled,
+		NarrationOff:          !newCfg.Features.NarrationEnabled,
+		LoginBindOff:          !newCfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: newCfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
 		RecordClientInfo:      newCfg.Logging.RequestClientInfo,
@@ -991,6 +1061,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		AllowedModels:    newAllowedModels,
 		AllowlistEnabled: newAllowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
+		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
+		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
 		ThinkingEnabled:        newCfg.Thinking.Enabled,
 		ThinkingDefaultEffort:  newCfg.Thinking.DefaultEffort,
@@ -1028,6 +1100,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring, newCfg.ExpiringSoonDur)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.SetKeepaliveRefreshWindow(newCfg.KeepaliveRefreshWindowDur)
+	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
 	p.SetReserveCredits(*newCfg.Pool.ReserveCredits)              // 保留积分热生效（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm) // 按域覆盖热生效（issue #147）
 	p.SetAccountPriority(newCfg.Pool.AccountPriority)             // 账号优先级/占比热生效（issue #62）

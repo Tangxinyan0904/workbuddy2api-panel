@@ -45,6 +45,15 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.BusyRetry || c.Features.BusyWaitSeconds != 60 {
 		t.Errorf("features.busy_retry / busy_wait_seconds 示例应为 true / 60: %+v", c.Features)
 	}
+	// 预告式收尾救援默认开（issue #245 靠它），但 agent 客户端可以关（issue #273）——
+	// 示例必须让用户看得到这个开关。
+	if !c.Features.NarrationEnabled {
+		t.Error("features.narration_enabled 示例值应为 true（默认开启）")
+	}
+	// 加号绑定号池出口默认开：示例里必须看得见，否则用户不知道登录本身也走代理池。
+	if !c.Features.LoginBindProxy {
+		t.Error("features.login_bind_proxy 示例值应为 true（默认开启）")
+	}
 	// features.three_d_enabled / three_d_temp_tokens / three_d_auto_token：3D 默认关闭，
 	// 凭证表必须可见（空对象即可），否则用户既不知道有开关、也不知道凭证配在哪；
 	// 自动签发默认 true，示例必须显式体现（缺省行为要让用户看得到）。
@@ -56,5 +65,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 	}
 	if !c.Features.ThreeDAutoToken {
 		t.Error("features.three_d_auto_token 示例值应为 true（自动签发默认开启）")
+	}
+	// security.ip_blacklist（issue #244）：示例必须是存在的数组，否则用户不知道
+	// 网关能在入口封 IP（标题是「功能升级」，但配置项根本看不见就等于没有）。
+	if c.Security.IPBlacklist == nil {
+		t.Error("security.ip_blacklist 示例应存在（空数组即可）")
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
@@ -73,6 +74,10 @@ type Config struct {
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
 
+	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
+	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
+	RescueToday func() map[string]int
+
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
@@ -96,6 +101,12 @@ type Config struct {
 	// 空 = 网关不启用。ImportReceiptFile 是导入回执的落盘位置（空 = 只留在内存）。
 	ImportKey         string
 	ImportReceiptFile string
+
+	// ModelLimits 模型限流映射（token/credit 配额 + 命中动作 + 降级链）的共享 tracker。
+	// 与 internal/server 注入的是**同一个实例**：面板改策略、请求路径按同一份策略
+	// 判定，两处各建一个就会出现「页面说还能跑、请求已经被拦」。
+	// nil = 未启用（四个 model_limits 端点统一返回 503）。
+	ModelLimits *ratelimit.Tracker
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -233,6 +244,11 @@ type loginSession struct {
 	// 国际域 codebuddy.ai 与 workbuddy.ai 同后端不同主机，混用会把请求打到非签发域。
 	// 空 = 老会话/未指定，按 cn 处理（siteOrDefault 归一）。
 	site string
+	// proxyID 本次登录出站钉住的号池节点（空 = 直连）。登录开始时选一次、poll 的
+	// 三个端点都用它，账号落盘后再写成该号的固定绑定（见 bindLoginProxy）：加号用的
+	// 出口与之后做任务用的出口必须是同一条，否则「先在这条 IP 上注册、再换一条用」
+	// 本身就是风控眼里的强关联信号，也查不出这号是哪个出口注册的。
+	proxyID string
 	// processing 该 state 正在落盘（含签到/余额校验等副作用）。前端每 3s 轮询，而成功
 	// 分支的副作用可能耗时数秒：没有这个闸门，第二个并发 poll 会把整段流程再跑一遍。
 	processing bool
@@ -292,12 +308,19 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/model_rules/delete", p.modelRuleDelete)
 	p.mux.HandleFunc("POST /panel/api/model_rules/apply", p.modelRuleApply)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_rules", p.accountModelRules)
+	// 模型限流映射（面板「模型限流映射」页）：额度策略、命中动作、降级链、导出。
+	// 全部转发到 internal/ratelimit 的 tracker，面板不自己算额度。
+	p.mux.HandleFunc("GET /panel/api/model_limits", p.modelLimits)
+	p.mux.HandleFunc("POST /panel/api/model_limits/policy", p.modelLimitsPolicy)
+	p.mux.HandleFunc("POST /panel/api/model_limits/preview", p.modelLimitsPreview)
+	p.mux.HandleFunc("POST /panel/api/model_limits/export", p.modelLimitsExport)
 	// 封禁账号探活：只读探测上游是否已解封，不 revive、不参与选号。
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/probe_ban", p.accountProbeBan)
 	p.mux.HandleFunc("POST /panel/api/login/start", p.loginStart)
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPoll)
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
+	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
 	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
@@ -445,7 +468,17 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"balance_refreshed_at": p.balanceRefreshedAt(),
 		// 账号目录热重载（issue #199）：面板显示「上次重载时间/结果摘要」。
 		"reload": p.reloadSnapshot(),
+		// 今日救援次数（issue #273）：每条救援都要多打一次上游、重付整段 prompt。
+		"rescue_today": p.rescueToday(),
 	})
+}
+
+// rescueToday 今日各类救援次数；未接回调（或跨天归零后）为空对象。
+func (p *Panel) rescueToday() map[string]int {
+	if p.cfg.RescueToday == nil {
+		return map[string]int{}
+	}
+	return p.cfg.RescueToday()
 }
 
 // reloadSnapshot 热重载状态（面板展示用）。无轮询时 interval_sec=0，前端据此
@@ -899,6 +932,23 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 					e["busy"] = lv
 				}
 			}
+		}
+	}
+
+	// 付费变体（ModelRateLimitCap.paidId，见 upstream/clientpick.go）：客户端菜单把它们
+	// 并进 freeId 那一行，所以 /v1/models 不列；面板必须列——不列的话没人知道「免费额度
+	// 撞顶后还能按积分继续跑」，只能靠试（#310）。放在繁忙度之后：付费 id 不参与
+	// /v2/chat/busy 观测（它本就不是菜单行，多送一个 id 只会换来一条无意义的失败）。
+	for _, realm := range []string{"cn", "global"} {
+		if realm == "global" && !p.cfg.Upstream.GlobalEnabled {
+			continue
+		}
+		for _, mi := range p.cfg.Upstream.PaidVariantModels(realm) {
+			e := panelModelEntry(realm, mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP)
+			if mi.PaidVariantOf != "" {
+				e["paid_variant_of"] = realm + ":" + mi.PaidVariantOf
+			}
+			out = append(out, e)
 		}
 	}
 

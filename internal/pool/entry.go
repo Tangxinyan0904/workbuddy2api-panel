@@ -89,6 +89,9 @@ type Status struct {
 	// 所以真实值必须保留；但 /status 的 credits 语义是「当前可用量」，禁用号必须报 0
 	// —— 否则面板顶部的积分总计会把死钱算进可用额度。两者都要，故分开。
 	CreditsRaw int64 `json:"credits_raw,omitempty"`
+	// LatencyEWMA 账号级首字节耗时指数加权平均（毫秒，0 = 尚无样本）。
+	// 只为可观测：选号降权用的是内部值，这里透出便于验证「慢号是否真被压下去」。
+	LatencyEWMA int64 `json:"latency_ewma,omitempty"`
 	// ReserveBlocked 是否因「保留积分」停牌（余额已知且 <= 阈值）：账号仍在池中、
 	// 照常跑定时任务，只是不接单。阈值 0 / 余额未知 → false。
 	ReserveBlocked bool `json:"reserve_blocked,omitempty"`
@@ -96,6 +99,13 @@ type Status struct {
 	// 此前只落 state.json 不透出：上游批量注销会话后号已不可用，面板仍显示「可用」，
 	// 要等每日保活连败满阈（≈3 天）才转 disabled（issue #215 复盘）。
 	SessionDeadFails int `json:"session_dead_fails"`
+	// RenewDead 上游已判死 refresh token、access token 仍有效（chat 还能用）。
+	// 与 session_dead_fails 的差别是「还有救没救」：那个还能靠重登/重试恢复，
+	// 这个从置位起就只剩 access token 的自然寿命，到期即断服（issue #296）。
+	RenewDead bool `json:"renew_dead,omitempty"`
+	// AccessExpires access token 到期时刻（零值 = 未知）。RenewDead 时它就是断服时刻，
+	// 面板据此倒计时——「还剩 15 天且救不回来」与「还剩 15 天且能自动续」是两种决策。
+	AccessExpires time.Time `json:"access_expires,omitempty"`
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
@@ -123,6 +133,12 @@ type Status struct {
 	// Realm 账号域（cn/global，auth.Realm() 计算值；含 global.enabled 开关闸）。
 	// 供面板/状态接口按域分组展示。
 	Realm string `json:"realm,omitempty"`
+	// Domain 凭证签发主机（auth 文件里的 domain 原值，如 www.codebuddy.cn /
+	// www.workbuddy.cn / www.workbuddy.ai）。
+	// 为什么单独给：同一 realm 下有多个签发方，上游清退是按签发方整批扫的
+	// （#296：cn 域 23 个 codebuddy.cn 号被清 21，同形态的 workbuddy.cn 号全活）。
+	// 出事时要能按签发方分组看「哪一批没了」，不能靠 realm 分组。
+	Domain string `json:"domain,omitempty"`
 	// Enterprise 企业版账号（auth.EnterpriseID 非空，计算值不落盘）。
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
@@ -282,6 +298,7 @@ type entry struct {
 	// 从规则本体展开的运行态集合，读时无需再查规则表。
 	ruleIDs      []string
 	ruleDeny     map[string]struct{}
+	ruleDenyLow  map[string]int64 // 带积分线的黑名单：model → 积分线（低于它才拦）
 	ruleAllow    map[string]struct{}
 	ruleHasAllow bool
 	// disabledAt 禁用时刻（零值 = 未禁用）。与 reason 配对：运维需要知道
@@ -293,6 +310,21 @@ type entry struct {
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
 	// usedSeq 提供严格全序，与时间精度无关。运行态，不持久化。
 	usedSeq uint64
+	// latencyEWMA / hasLatency 账号级 TTFB（首字节等待）指数加权移动平均，运行态不持久化。
+	//
+	// 为什么需要（20261127 实测）：选号此前完全不看延迟 —— 实测两个号 82%/59% 的请求
+	// 首字节 >4s（均值 8.6s / 6.6s），却因为余额项权重高而拿到最多流量；而两个
+	// 0% 慢的号只分到零星请求。整体 tok/s 被慢号拖到 34。
+	//
+	// 为什么用 EWMA 而不是「累计平均」：weightOfScaled 里删掉的「成功率 ×3」因子
+	// 正是死在这个坑上（errTotal 终身累计 ⇒ 早期出错的号被永久压权、永不恢复）。
+	// EWMA 只记近期表现，账号变快后权重会自己爬回来。alpha=0.3 时约 10 个样本
+	// 就把旧值权重压到 3% 以下。
+	//
+	// 仅流式请求喂入：非流式的"TTFB"实为全部生成耗时，与首字节渲染不同量纲，
+	// 混进来会污染信号。
+	latencyEWMA float64 // 毫秒；hasLatency=false 时无意义
+	hasLatency  bool
 	// breakerUntil / fails / retryCount 为熔断器运行态（不持久化）。
 	// fails 是唯一的"连续失败"计数器：任何错误喂入，达到 breakerThreshold 触发熔断（指数退避），
 	// 跨入口累计，成功/熔断/统一复活时清零（保留 retryCount 驱动退避指数）。
@@ -322,6 +354,11 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	// renewDead 上游已判死 refresh token、但 access token 还没过期（chat 仍 200）。
+	// 与 sessionDeadFails 正交：那个是「AT 也废了、离禁用还差几次」，这个是「还能用但
+	// 再也续不上」——access token 到期即断服，期间没有任何自动续期路径（issue #296）。
+	// 运行态不持久化：重启后下一轮余额刷新（5m）会重新置位，为此改 state 结构不值。
+	renewDead bool
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态

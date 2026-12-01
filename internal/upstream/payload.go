@@ -8,10 +8,29 @@ import (
 	"encoding/json"
 	"log"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 )
+
+// reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
+var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
+
+// re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
+// 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
+func re2Pattern(p string) (string, bool) {
+	if !strings.Contains(p, `\u`) {
+		return p, true
+	}
+	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
+		return `\x{` + strings.Trim(m[2:], "{}") + `}`
+	})
+	if _, err := regexp.Compile(q); err != nil {
+		return "", false
+	}
+	return q, true
+}
 
 // PrepareBodyOpt 单 pass 改写；sanitize=false 时行为完全还原（仅强制 stream + 归一化 tool_choice）。
 func PrepareBodyOpt(src []byte, sanitize bool) []byte {
@@ -141,15 +160,15 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	// 历史裁剪先于 tool 配对：cut 落在整轮边界上，不会切出半个 tool 配对；
 	// 万一客户端自己的历史本来就断了，后面两步照样兜底。
 	trimHistory(obj, keepRounds)
-	// tool 配对三步（见 tool_pairing.go）：先重排早到结果，再重排插入物，最后清孤儿。
+	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果，再重排插入物，最后清孤儿。
 	// 所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求通过」的
 	// 安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，
 	// 必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）同样判
 	// 配对断裂，先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
-	// reorderEarly 排最前：它只处理「结果早于调用」这一种顺序倒置，倒置没修时
-	// repack 会把那条早到的 tool 当成普通消息原样留在原地（role != assistant → 直通），
-	// 后面 cleanup 又因两侧 id 都在而判定「配对完整」，倒置就一路带到上游撞 11148。
+	// mergeAdjacent 排最前：相邻两批 tool_calls（中间夹正文）是「前一批无结果调用」，
+	// 不先并批，reorderEarly / repack 都把它当两条独立 assistant 原样放过。
 	if msgs, ok := obj["messages"].([]any); ok {
+		msgs, _ = mergeAdjacentToolCalls(msgs)
 		msgs, _ = reorderEarlyToolResults(msgs)
 		msgs, _ = repackToolResultBlocks(msgs)
 		msgs, _ = cleanupOrphanToolCalls(msgs)
@@ -996,8 +1015,21 @@ func normalizeSchemaTree(node any) {
 		}
 
 		// 5. pattern 转义修复
-		if p, ok := n["pattern"].(string); ok && strings.Contains(p, `\_`) {
-			n["pattern"] = strings.ReplaceAll(p, `\_`, `_`)
+		//   - `\_`（JS 正则里非法的转义，上游 RE2 也不认）：去掉反斜杠；
+		//   - `\uXXXX` / `\u{XXXX}`（JS 合法、RE2 没有 \u 转义）：换成等价的 \x{XXXX}。
+		//     issue #276：REA 6.9.0 给每个路径字段挂 ^[^\uD800-\uDFFF]*$，上游按 RE2
+		//     解析 → 400/11129「tools 不合规」，整个 tools 请求被拒，客户端所有工具都用
+		//     不了。译完仍编不过（混了别的 RE2 不认的语法）就丢掉这个 pattern：丢它只是
+		//     放宽一条本地正则，留着等于让整包工具被上游否掉。
+		if p, ok := n["pattern"].(string); ok {
+			if strings.Contains(p, `\_`) {
+				p = strings.ReplaceAll(p, `\_`, `_`)
+			}
+			if fixed, compiled := re2Pattern(p); compiled {
+				n["pattern"] = fixed
+			} else {
+				delete(n, "pattern")
+			}
 		}
 		if props, ok := n["patternProperties"].(map[string]any); ok {
 			rebuilt := false

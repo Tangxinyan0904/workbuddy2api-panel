@@ -24,11 +24,19 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/prompt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
 )
+
+// modelLimitDegradeHops 是本地配额降级最多连降几级。
+//
+// 三级足够覆盖「A 配额用尽 → B 也用尽 → C 还有余量」这种常见形态，又不至于让一次
+// 请求连改三次模型把请求体里的顶层 model 改得面目全非。链上真正的模型由策略链决定
+// （人工链 > pool.model_fallback > 自动链），这里只限制「一路降到底」的深度。
+const modelLimitDegradeHops = 3
 
 // Config handler 依赖。
 type Config struct {
@@ -49,6 +57,11 @@ type Config struct {
 	// 前缀均可），value = 6004 限流时改用的等价模型。空/nil = 不降级（老行为）。
 	// 只对 6004 模型级限流生效；降级不写持久状态，冷却到期自动回原模型。
 	ModelFallback func() map[string]string
+
+	// ModelLimits 模型限流映射 tracker（可选；nil = 未启用，全部判定与降级链跳过，
+	// 老行为逐字节不变）。与面板注入的是同一个实例：本地强制用的策略就是面板上
+	// 那份，否则会出现「面板显示超额、请求照样放行」。
+	ModelLimits *ratelimit.Tracker
 
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
 	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
@@ -84,6 +97,10 @@ type Config struct {
 	// ModelsAliases 模型映射原始条目（config models.aliases，"客户端名=真实名"；
 	// issue #30；Live 为 nil 的裸用/测试路径经 loadLive() 归一化后使用）。
 	ModelsAliases []string
+
+	// IPBlacklist 入站 IP 黑名单原始条目（config security.ip_blacklist，issue #244；
+	// Live 为 nil 的裸用/测试路径经 loadLive() 归一化后使用）。
+	IPBlacklist []string
 
 	// Usage 逐请求用量记录器（可选；nil = 不记录）。
 	Usage *usage.Recorder
@@ -127,6 +144,9 @@ type Config struct {
 	// 默认不落盘。热生效，经 livecfg 快照。
 	RecordContext bool
 
+	// TTSEnabled / ASREnabled 官方语音端点的静态回退（features.tts_enabled / asr_enabled）。
+	TTSEnabled bool
+	ASREnabled bool
 	// EmbeddingsEnabled 实验特性 /v1/embeddings 开关的静态回退（features.embeddings_enabled）。
 	// Live 非 nil 时以热快照为准；裸用/单测路径用本字段。
 	EmbeddingsEnabled bool
@@ -159,6 +179,8 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		APIKey:                h.cfg.APIKey,
 		SoftCooldown:          h.cfg.SoftCooldown,
 		EmbeddingsEnabled:     h.cfg.EmbeddingsEnabled,
+		TTSEnabled:            h.cfg.TTSEnabled,
+		ASREnabled:            h.cfg.ASREnabled,
 		WatermarkStripEnabled: h.cfg.WatermarkStripEnabled,
 		ThreeDEnabled:         h.cfg.ThreeDEnabled,
 		RecordClientInfo:      h.cfg.RecordClientInfo,
@@ -167,7 +189,13 @@ func (h *Handler) loadLive() livecfg.Snapshot {
 		AllowedModels:         allowed,
 		AllowlistEnabled:      enabled,
 		ModelAliases:          livecfg.NormalizeModelAliases(h.cfg.ModelsAliases),
+		IPBlacklist:           livecfg.NormalizeIPBlacklist(h.cfg.IPBlacklist),
 	}
+}
+
+// ipBlocked 报告入站请求是否命中 security.ip_blacklist（issue #244）。
+func (h *Handler) ipBlocked(r *http.Request) bool {
+	return h.loadLive().IPBlacklist.Blocks(requestClientIP(r))
 }
 
 // modelAlias 查 aliases 映射（issue #30）：客户端名（剥 realm 前缀后的裸名，
@@ -251,9 +279,9 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
-	cfg     Config
-	mux     *http.ServeMux
-	degrade degradeGate
+	cfg    Config
+	mux    *http.ServeMux
+	rescue rescueMemory
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
@@ -326,6 +354,10 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/embeddings", h.withAuth(h.embeddings))
 	// 实验特性：水印裁切（features.watermark_strip_enabled，默认关闭；关着时回 403）。
 	h.mux.HandleFunc("POST /v1/images/strip-watermark", h.withAuth(h.watermarkStrip))
+	// 实验特性：官方语音端点（features.tts_enabled / asr_enabled，默认关闭；关着时回 403）。
+	// 协议来自官方桌面端包的静态反查（见 upstream/speech.go 文件头），已用真号跑通 TTS→ASR。
+	h.mux.HandleFunc("POST /v1/audio/speech", h.withAuth(h.speech))
+	h.mux.HandleFunc("POST /v1/audio/transcriptions", h.withAuth(h.transcriptions))
 	h.mux.HandleFunc("POST /v1/messages", h.withAnthropicAuth(h.messages))
 	h.mux.HandleFunc("POST /messages", h.withAnthropicAuth(h.messages))
 	// Claude Code 上下文将满时会调官方计数端点，上游没有对应接口，这里本地估算
@@ -336,6 +368,13 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /v1/search", h.withAuth(h.search))
 	// DeepSeek Fetch API 形状（DSH 的 web-deepseek-api 把 /search 与 /fetch 指向同一 base）。
 	h.mux.HandleFunc("POST /v1/fetch", h.withAuth(h.fetch))
+	// DeepSeek 官方形状的别名：官方文档的端点是 {base}/v1/tools/search 与
+	// {base}/v1/tools/fetch，与上面两条同一份实现（形状差异见 search.go 的兼容层）。
+	// 别名不是「风格冗余」：dsh-free-search 的 deepseekToolsEndpoint() 会把用户填的
+	// .../v1 强制改写成 .../v1/tools/search，用户无法靠配置绕开；照官方文档填 base
+	// 的客户端同样只会打这个路径。缺了它，这些调用方只能靠「粘贴完整端点」绕。
+	h.mux.HandleFunc("POST /v1/tools/search", h.withAuth(h.search))
+	h.mux.HandleFunc("POST /v1/tools/fetch", h.withAuth(h.fetch))
 	// POST /v2/chat/busy：官方客户端的「模型忙」预检（国区上游 200、国际版上游 404，
 	// 见 busy.go 文件头）。本地按池台账算，不打上游。
 	h.mux.HandleFunc("POST /v2/chat/busy", h.withAuth(h.chatBusy))
@@ -366,9 +405,13 @@ func NewHandler(cfg Config) *Handler {
 // 行日志/归档/来源采集/X-Request-Id——一视同仁，别再按单路径放行（Codex 走
 // /v1/responses，曾因此整类请求无来源、不入归档）。
 //
-// 出图/出视频/3D 也在表里：它们不扣 chat 的 token，但同样按上游回执扣积分，
-// 不进台账就等于面板拿不到这笔钱（issue #249）——POST /v1/videos 与
-// /v1/videos/generations 是同一个 handler，曾只登记了后者。
+// 进表的标准是「**任何被代理到上游的 POST**」，不是「会不会扣积分」：出图/出视频/3D
+// 按上游回执扣积分，不进台账等于面板拿不到这笔钱（issue #249）；检索/抓取/嵌入不扣
+// 积分，但同样是一次真实的出网调用，不进台账就成了「出问题面板零痕迹」的盲区
+// （issue #275：8 天 22573 条归档里 /v1/search 与 /v1/fetch 一条都没有，免费检索
+// 的调用量、失败率、耗时、来源 IP/UA 全部不可见）。这两类只是 credit 记 0，不影响
+// 任何记账口径。DeepSeek 形状的别名（/v1/tools/search、/v1/tools/fetch）打的是同一
+// 份实现，同样在表内——漏掉它们等于给同一能力留一个「查不到」的后门。
 //
 // GET 的查询路径（/v1/videos/{id}、/content）刻意不在表里：ServeHTTP 只对 POST 挂
 // trace，轮询不扣费，进归档只会把一次生成摊成 N 条 0 积分记录。
@@ -377,13 +420,23 @@ func isChatEntry(path string) bool {
 	case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/messages",
 		"/v1/images/generations", "/v1/images/edits",
 		"/v1/videos", "/v1/videos/generations", "/v1/videos/tasks",
-		"/v1/3d/generations", "/v1/3d/tasks":
+		"/v1/3d/generations", "/v1/3d/tasks",
+		"/v1/search", "/v1/fetch", "/v1/tools/search", "/v1/tools/fetch", "/v1/embeddings",
+		"/v1/audio/speech", "/v1/audio/transcriptions":
 		return true
 	}
 	return false
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 入站 IP 黑名单（issue #244）：整站第一道闸，先于鉴权与请求日志——被拦的扫描
+	// 流量不选号、不写日志（要的就是不再刷屏，记下来正是要被清掉的那种噪音）。
+	// /healthz 与 /panel/ 豁免：坏规则不能让探活失败触发重启，也不能把运维自己关在
+	// 门外（面板是唯一的在线恢复入口）。
+	if p := r.URL.Path; p != "/healthz" && !strings.HasPrefix(p, "/panel/") && h.ipBlocked(r) {
+		writeOpenAIError(w, http.StatusForbidden, "ip_blocked", "client IP is blocked by gateway policy")
+		return
+	}
 	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatEntry(r.URL.Path) {
 		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
 		if h.loadLive().RecordClientInfo {
@@ -846,7 +899,38 @@ func (h *Handler) modelList() []map[string]any {
 	// 出图模型（目录里被 tag 剔掉的 text-to-image / image-to-image）：对话列表照旧不含它们，
 	// 这里以 image_generation=true 单列——客户端据此发现可用的出图模型名，不会误发对话。
 	out = append(out, h.generationModelEntries()...)
+	disambiguatePromoNames(out)
 	return out
+}
+
+// disambiguatePromoNames 给「同域内与兄弟模型重名」的优惠条目补上标签：
+// 上游 hy4-flash-free 与 hy4-flash 都叫「Hy4 flash」，而一个 0 分、一个 x0.03——
+// 只认 name 的客户端里这两行长一样，选了免费那行的可能实际发出付费 id（issue #286）。
+// 名字唯一的条目不碰（多数优惠模型如 glm-5.2 夜间折扣没有同名兄弟）；跨域同名也不碰，
+// id 前缀本来就不同。
+func disambiguatePromoNames(list []map[string]any) {
+	key := func(e map[string]any) string {
+		id, _ := e["id"].(string)
+		realm, name := id, ""
+		if i := strings.IndexByte(id, ':'); i >= 0 {
+			realm = id[:i]
+		}
+		name, _ = e["name"].(string)
+		return realm + "|" + name
+	}
+	count := map[string]int{}
+	for _, e := range list {
+		count[key(e)]++
+	}
+	for _, e := range list {
+		name, _ := e["name"].(string)
+		label, _ := e["promo_label"].(string)
+		if name == "" || label == "" || count[key(e)] < 2 {
+			continue
+		}
+		e["name"] = name + "（" + label + "）"
+		count[key(e)]-- // 同名同标签的兄弟只改一条，够区分即可
+	}
 }
 
 // generationModelEntries /v1/models 里的出图模型条目（来自最近一次目录解析的旁路留存，
@@ -1026,6 +1110,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		h.writeBodyError(w, berr, false)
 		return
 	}
+	// 入站必须是 JSON。上游对畸形体只回「invalid character 'P' looking for beginning of
+	// value」+ code 11101——从这句话看不出是谁把 body 发坏的，而网关此前会原样转发
+	// （2026-11-27 真机实测：body 以 "POST " 开头也照转）。这里提前拦住，并把开头片段
+	// 回给客户端：报的人一眼就能看到自己的客户端到底发了什么，不用等服务端抓包。
+	if trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))); !json.Valid(trimmed) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(trimmed), 48)))
+		return
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
@@ -1081,15 +1174,36 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 本账号换用等价模型重试（curModel 改指向等价模型），随后重置回 bareModel。
 	//
 	// ⚠️ 为什么必须与 bareModel 分开：降级后二者指向**不同模型**，而它们要喂给不同用途 ——
-	//   - **实际用途**（选号 / 出站 body 重写 / 成本记账 / 提示语）→ curModel
-	//   - **冷却记账**（applyErrorPolicy 的 6004 分支）→ bareModel（**限流的是原模型**！
-	//     若误记成等价模型，会把本来好好的等价模型也冷却掉，降级就白做了）
+	//   - **实际用途**（选号 / 出站 body 重写 / 用量与成本记账 / 提示语）→ curModel
+	//   - **冷却记账**（applyErrorPolicy 的 6004 分支）→ 也是 curModel：6004 是**本次**
+	//     出站的那个模型撞墙的，记到它名下才对；记 bareModel 会在多级降级时把「已经
+	//     放弃的模型」反复记一遍、把真正被限流的等价模型当成健康（下一条请求立刻再撞
+	//     一次 6004，限流页也把额度记在错模型上）。降级目标本身没被上游拒绝前不会被
+	//     冷却——applyErrorPolicy 只在**收到错误之后**才调用。
 	curModel := bareModel
+	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
+	// 全部处于该模型的 6004 冷却中」才降级（issue #306）。v4.1 的免费窗口是按账号 24h
+	// 各算各的，一个号用完不等于全池用完——只为它降级会把别的号还留着的额度作废。
+	// 只认这一对、不推广：其它链的 6004 立刻降级是既有文档行为，动它等于改所有部署的路由。
+	poolQuotaPair := func(to string) bool {
+		return curModel == "deepseek-v4.1-flash" && to == "deepseek-v4-flash"
+	}
 	// fallbackTried 记录本请求**已试过的降级目标**，防 A→B→A 循环。
 	// 与 tried（按账号去重）正交：降级是「同账号换模型」，故需独立追踪。
 	fallbackTried := map[string]bool{}
 	// fallbackTo 返回 curModel 的等价模型（未配置 / 已试过 / 自指 → 空）。
 	fallbackTo := func() string {
+		// 一、模型限流映射的策略链优先：它是运维在面板上对「这个模型额度用尽后该去哪」的
+		// 显式声明，比全局 model_fallback 表更精确（可带域前缀、可写倍率备注）。
+		// 白/黑名单过滤不因来源而放松 —— 链上指到禁用模型就当该环不成立，继续走老表，
+		// 而不是把用户硬送到一个不许用的模型上。
+		if tr := h.cfg.ModelLimits; tr != nil {
+			if to := tr.NextChainTarget(realm, curModel, fallbackTried); to != "" && to != curModel &&
+				h.allowedModel(realm, to) && !h.hiddenModel(realm, to) {
+				return to
+			}
+		}
+		// 二、退回 pool.model_fallback 表（老机制，语义不变）。
 		if h.cfg.ModelFallback == nil {
 			return ""
 		}
@@ -1112,13 +1226,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return to
 	}
 	// applyFallback 把本轮模型切到等价模型，并重写出站 body 的顶层 model。
-	// 只改 curModel —— bareModel 保持原模型，供冷却记账使用。
+	// 只改 curModel —— bareModel 保持原模型（日志里的「原模型 -> 等价模型」、提示语、
+	// 路由显示都用它）；记账与冷却都跟着 curModel，见上。
 	applyFallback := func(to string) bool {
 		if to == "" {
 			return false
 		}
 		fallbackTried[to] = true
-		log.Printf("model fallback: %s -> %s (6004 model rate limit, uid pending)", curModel, to)
+		// 这里不打日志：三个调用点的措辞不一样（6004 冷却、无号可接、本地配额降级），
+		// 各自打自己的那行，免得这里写死一种原因把别的场景说错。
 		curModel = to
 		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法
 		// （解析 → 改顶层 model → 重序列化），保持单一路径、避免两套改写逻辑漂移。
@@ -1199,11 +1315,70 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 模型限流映射的本地强制（model limits）：在选号之前按 (域, 模型) 的配额判一次，该拦就拦、
+	// 该降就降。为什么不等到撞上游再靠 6004 兜底：本地已经知道超额时还发出去，白烧一次
+	// 上游调用，还可能把账号推进冷却，反而更慢更贵。
+	// tracker 为 nil（未装配）时整段跳过 —— 未启用该功能时行为逐字节不变。
+	if tr := h.cfg.ModelLimits; tr != nil {
+		if d := tr.Decide(realm, curModel); d.Action != "" {
+			switch d.Action {
+			case ratelimit.ActionHold:
+				msg := fmt.Sprintf("model %s hit its token/credit quota on realm %s", curModel, realm)
+				if d.Reason != "" {
+					msg = fmt.Sprintf("model %s hit its token/credit quota on realm %s: %s", curModel, realm, d.Reason)
+				}
+				// Retry-After：给客户端一个「最早什么时候有额度滚出窗口」的提示（近似值，
+				// 口径见 internal/ratelimit/README.md）。不给重试时刻的 429 会让客户端按指数退避
+				// 空转，不如直接告诉它窗口什么时候翻篇。
+				if d.RetryAfterSec > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSec))
+				}
+				writeOpenAIErrorHint(w, http.StatusTooManyRequests, "model_limit_hold", msg,
+					"this is a local quota policy, not an upstream rate limit: retrying the same model keeps failing until the window rolls over; pick another model or ask the operator to raise the quota")
+				st.status = http.StatusTooManyRequests
+				st.outcome = reqlog.OutcomeHTTPError
+				return
+			case ratelimit.ActionDegrade:
+				// 降级目标仍要过白/黑名单：策略链是运维建议，禁用的是运维决定，后者更硬。
+				//
+				// 允许再降一级：配额是**按模型各算的**，目标模型自己也可能已经吃紧。
+				// 不复查就往下走，等于「明知道目标也会超额还照样发出去」，本地限流就成了
+				// 摆设。每换一次模型都重新判一次，最多降 modelLimitDegradeHops 级；
+				// fallbackTried 保证不会在 A→B→A 之间打转。
+				//
+				// 这里**不**套 6004 的「全池额度冷却」门控：这条链是运维在面板上写下的
+				// 显式意图（本地配额吃紧就换模型），跟上游有没有 6004 无关；套上去会让
+				// 「本地配额超了但还没人撞过 6004」的部署彻底不降级，等于把这条链关掉。
+				for hop := 0; hop < modelLimitDegradeHops; hop++ {
+					if d.Target == "" || fallbackTried[d.Target] ||
+						!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
+						break
+					}
+					log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
+					applyFallback(d.Target)
+					// 记下本轮实际用的模型：请求日志/归档要看到降级后的模型，
+					// 否则日志里会写着原模型，排查时对不上。
+					st.modelEff = curModel
+					d = tr.Decide(realm, curModel)
+					if d.Action != ratelimit.ActionDegrade {
+						break
+					}
+				}
+			}
+		}
+	}
+
 	tried := map[string]bool{}
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。
 	// 默认零值 Blocked=false = 按既有的"没有可用账号"口径报错。
 	var modelBlock pool.ModelBlockStatus
+	// noPick 选号失败的成因拆解（issue #276）：15 个号有余额却只看到 no_healthy_account
+	// 时，得能从响应本身看出是谁挡的（保留积分/保底/在途/冷却/已试过）。
+	var noPick pool.NoPick
+	// noPickFailed 本请求是否在选号处失败过。日志等错误码定稿后再打：规则全量拒绝
+	// 走的是 400 model_not_allowed，不是 503（issue #304）。
+	noPickFailed := false
 	// busyWaited 本次请求是否已经为「模型繁忙」等过一轮（issue #46，见 acct==nil 分支）。
 	busyWaited := false
 	// queueWaited 本次请求是否已经为 6020/6021 渠道排队等过一轮（见 ErrUpstreamBusy 分支）。
@@ -1313,10 +1488,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		} else if delta.HasPromptTokens || delta.HasCompletionTokens {
 			st.totalTokens = st.promptTokens + st.completionTokens
 		}
-		delta.Model = bareModel
-		if delta.Model == "" {
-			delta.Model = peek.Model
-		}
+		// 归属口径 = **本轮实际出站的模型**（curModel），不是请求的原模型：
+		// 6004 降级 / 本地限流降级会把本轮换成等价模型，而上游按「账号 × 模型」发配额，
+		// 记到原模型上会让原模型虚高（限流页出现 941.9M / 600M 这类超额）、兜底模型虚低。
+		delta.Model = attemptModel(curModel, bareModel, peek.Model)
 		latency := time.Since(started)
 		latencyMs := latency.Milliseconds()
 		if latencyMs < 1 {
@@ -1335,6 +1510,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
+		// 延迟感知路由（20261127）：把流式首字节耗时喂给账号级 EWMA，供选号降权慢号。
+		// ttfb<=0 时 NoteLatency 内部直接返回 —— 非流式天然没有首帧观测，
+		// 其"TTFB"是全部生成耗时，量纲不同不能混进同一信号。
+		h.cfg.Pool.NoteLatency(uid, ttfb.Milliseconds())
 
 		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。
@@ -1343,6 +1522,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			realm := "cn"
 			if a, ok := h.cfg.Pool.Status(uid); ok && a.Realm != "" {
 				realm = a.Realm
+			}
+			// 倍率维度同样跟着本轮模型走：降级后实际模型倍率不同，沿用请求原模型的倍率
+			// 会让 /panel/api/usage 的按倍率聚合与成本视图对不上真实出站模型。
+			rate := modelRate
+			if h.cfg.Upstream != nil && delta.Model != bareModel {
+				rate = h.cfg.Upstream.ModelRate(realm, delta.Model)
 			}
 			h.cfg.Usage.Add(time.Now(), realm, uid, delta.Model, usage.Delta{
 				PromptTokens:     delta.PromptTokens,
@@ -1353,7 +1538,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				HasTotal:         delta.HasTotalTokens,
 				Credit:           credit,
 				HasCredit:        hasCredit,
-				ModelRate:        modelRate,
+				ModelRate:        rate,
 				LatencyMs:        delta.LatencyMs,
 				HasLatency:       delta.HasLatencyMs,
 				TokensPerSecond:  delta.TokensPerSecond,
@@ -1365,42 +1550,64 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 系统提示词改写（出站前、轮转前；每个请求一次）。
-	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
-	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
-	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
-	//   - passthrough + 降级期：换 Degraded 中性提示词直达，不再先撞 400。
-	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
-	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
-	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
-	degradedApplied := false
-	// splitApplied / movedApplied 11-128 的两层「不改文本」抢救各用一次（拆句留在 system、
-	// 搬家进 user），与 degradedApplied（中性提示词替换）按顺序各用一次，避免同请求反复重试。
-	splitApplied := false
-	movedApplied := false
+	// 记忆 key 要整段解码 body，只在真用得上时才算：表空（绝大多数请求从没撞过墙）
+	// 就免掉这次全量解析。key 必须落在改写前的原文上（改写后哈希对不上查表值）。
+	origBody, rescueModel := body, curModel
+	rescueKeyValue := ""
+	rescueKeyOf := func() string {
+		if rescueKeyValue == "" {
+			rescueKeyValue = rescueKey(origBody, realm, rescueModel, h.cfg.PromptMode, h.cfg.PromptText)
+		}
+		return rescueKeyValue
+	}
+	var rescueSteps []int
+	rescueStage, rescueAttempts := 0, 0
+	rescueRemembered, rescueInvalidated := false, false
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
+	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
 		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
-		// 降级期：与下面重试阶梯同一优先级——拆句留在 system 最好，其次搬家，都不行才整体替换。
-		if split, ok := prompt.SplitSystemMessages(body); ok {
-			body = split
-			splitApplied = true
-		} else if moved, ok := prompt.MoveSystemToUser(body, prompt.Degraded); ok {
-			body = moved
-			movedApplied = true
-		} else {
-			body = prompt.Rewrite(body, prompt.Degraded)
-			degradedApplied = true
+	}
+	body = prompt.EnsureSystemFirst(body, h.cfg.PromptText)
+	if !h.rescue.empty() {
+		for _, step := range h.rescue.lookup(rescueKeyOf(), time.Now()) {
+			if transformed, ok := applyRescueStep(body, step); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, step)
+				rescueStage = step
+			}
 		}
 	}
-	// 渠道校验兜底：上游要求 messages[0] 必须是 system（首条 user 直接 400
-	// 11-128「first message is not system prompt」，首条 developer 报
-	// unapproved channel）——2026-10-20 真机实测三条对照。custom/append 天然
-	// 以 system 开头，passthrough 透传客户端消息时可能首条就是 user，故这里统一
-	// 兜一次。只补首条缺失这一种情况，其余消息逐字不动。
-	body = prompt.EnsureSystemFirst(body, h.cfg.PromptText)
+	if len(rescueSteps) > 0 {
+		rescueAttempts = 1
+		rescueRemembered = true
+		log.Printf("content rescue: replaying confirmed stage=%d", rescueStage)
+	}
+	learnRescue := func() {
+		if !rescueInvalidated && curModel == rescueModel && len(rescueSteps) > 0 {
+			h.rescue.remember(rescueKeyOf(), rescueSteps, time.Now())
+		}
+	}
+	rescueBlocked := func() bool {
+		if rescueRemembered {
+			h.rescue.forget(rescueKeyOf())
+			rescueInvalidated = true
+		}
+		if rescueKeyOf() == "" || rescueAttempts >= 3 {
+			return false
+		}
+		for rescueStage < 3 {
+			rescueStage++
+			if transformed, ok := applyRescueStep(body, rescueStage); ok {
+				body = transformed
+				rescueSteps = append(rescueSteps, rescueStage)
+				rescueAttempts++
+				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
+				return true
+			}
+		}
+		return false
+	}
 
 	// outbound model 名由 upstream.prepareBody 在同一次 JSON 解析里剥成裸名
 	// （realm 前缀是网关侧路由协议，上游不认前缀）。这里不再提前做整段
@@ -1446,6 +1653,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.RootRequestID = session.RequestIDForKey("root:" + sessKey)
 	}
 
+	tryPoolQuotaFallback := func(to string) bool {
+		if !poolQuotaPair(to) || !modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) {
+			return false
+		}
+		log.Printf("model fallback: %s -> %s (all accounts model quota limited, realm=%s)", curModel, to, realm)
+		applyFallback(to)
+		st.modelEff = to
+		clear(tried)
+		return true
+	}
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
@@ -1468,7 +1685,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// PickExcludingForRealm 直接返回 nil —— 若只在上游返回 6004 后降级，这里会
 			// **先报 503、根本走不到降级**，恰好在最需要降级的场景（全池被限流）失效。
 			// 故在「选不到号」时也尝试换模型：锁定等值模型后重新进入下一轮选号。
-			if to := fallbackTo(); to != "" {
+			if to := fallbackTo(); tryPoolQuotaFallback(to) {
+				i--
+				continue
+			} else if to != "" && !poolQuotaPair(to) {
 				log.Printf("model fallback: %s -> %s (no account for model, 6004 blocked)", curModel, to)
 				if applyFallback(to) {
 					st.modelEff = to
@@ -1519,7 +1739,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 在这里取一次快照，供下方错误构造区分；按 realm 统计，否则另一域的
 			// 健康号会把「本域全被模型级冷却挡住」掩盖成还有号可服务。
 			modelBlock = h.cfg.Pool.ModelBlockedForRealm(curModel, realm)
-			h.logNoSelectable(realm, curModel, modelBlock.Blocked)
+			noPick = h.cfg.Pool.NoPickForRealm(curModel, realm, tried)
+			noPickFailed = true
 			break
 		}
 		st.uid = acct.UID
@@ -1550,7 +1771,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// refresh token 失效 ≠ 账号不可用：AT 尚未过期时本请求仍会成功
 				// （issue #83 生产实测：refresh 恒 12153 的号 chat 仍 200）。
 				// 这种号不罚、也不换号——直接拿现有 AT 发这一次请求。
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && upstream.SessionDeadButUsable(acct) {
+				// SessionDeadFails>0 例外：chat 侧已真打过 401，JWT 的 exp 不代表可用
+				// （#296 实测被提前 15 天拉黑），继续宣称「仍有效」只会让面板撒谎。
+				usable := upstream.SessionDeadButUsable(acct)
+				if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
+					usable = false
+				}
+				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
+					h.cfg.Pool.MarkRenewDead(acct.UID)
 					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
 						logfmt.Label(acct.UID, acct.Nickname))
 				} else {
@@ -1646,64 +1874,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// ⚠️ 为什么只认 6004：11102（该后端无此模型）换模型也救不了（等价模型可能
 			// 同样没有）；11101/普通 429/5xx 是账号级或瞬时问题，换模型无意义。
 			//
-			// ⚠️ 冷却必须记在 **bareModel**（原模型）名下——见函数内 applyErrorPolicy
-			// 调用处。若误记成等价模型，会把本来好好的等价模型也冷却掉，降级白做。
+			// ⚠️ 冷却必须记在**本轮实际出站的模型**（curModel）名下——见下方
+			// applyErrorPolicy 调用处。它才是刚被 6004 拒掉的那个模型；记成 bareModel 会
+			// 在多级降级里把「已经放弃的模型」反复记一遍，而真正撞墙的等价模型仍被当成
+			// 健康：下一条同类请求会在同一个模型上再撞一次，限流页的推算式额度也会把
+			// 已用错记到别的模型上。反过来也不必担心冷却了「还没试过的降级目标」——
+			// applyErrorPolicy 只在收到错误之后才调用。
 			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) {
-				if to := fallbackTo(); to != "" {
-					// 先按原模型罚账号/记冷却（限流的是原模型），再切等价模型重试。
-					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-					savedBare := bareModel
+				if to := fallbackTo(); to != "" && !poolQuotaPair(to) {
+					// 先按本轮模型罚账号/记冷却，再切等价模型重试。
+					from := curModel
+					h.applyErrorPolicy(acct.UID, kind, string(respBody), curModel, uerr)
 					if applyFallback(to) {
 						st.modelEff = to
 						// 同账号重试：把该账号从 tried 移除（降级是「换模型」不是「换号」，
 						// 同一账号仍应有机会），并让 sticky 保持（本请求内不重绑）。
 						delete(tried, acct.UID)
-						bareModel = savedBare // 冷却记账口径不变，仅 curModel 改了
 						releaseHeld()
-						log.Printf("model fallback: %s -> %s (6004 model rate limit, uid=%s)", savedBare, to, acct.UID)
+						log.Printf("model fallback: %s -> %s (6004 model rate limit, uid=%s)", from, to, acct.UID)
 						continue
 					}
 				}
 			}
-			// 内容拦截误报（passthrough/append 模式）：三层抢救，从「改动最小」到「改动最大」。
-			// 每一层都只在本来就会失败的请求上多花一次上游调用，正常流量零影响。
-			//   ① SplitSystemMessages：按句界把 system 拆成多条，**仍在 system 里**，
-			//      文本一字不改（实测原段 400 / 拆开后 200，见 prompt 包注释）；
-			//   ② MoveSystemToUser：拆不动（单句 system）时把原文搬进首条 user；
-			//   ③ Rewrite(Degraded)：中性提示词整体替换，保证不再命中。
-			// 都被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
-			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !splitApplied {
-				if split, ok := prompt.SplitSystemMessages(body); ok {
-					body = split
-					splitApplied = true
-					// 置降级态：这条客户端的 system 每次都会被拦，逐请求重试等于双倍上游调用。
-					// 之后的新请求直接按拆分形态出站，文本不丢也不再撞墙。
-					h.degrade.Trigger()
-					delete(tried, acct.UID)
-					releaseHeld()
-					log.Printf("content-blocked (system fingerprint) -> split system into sentences, retry")
-					continue
-				}
-			}
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !movedApplied {
-				if moved, ok := prompt.MoveSystemToUser(body, prompt.Degraded); ok {
-					body = moved
-					movedApplied = true
-					h.degrade.Trigger()
-					delete(tried, acct.UID) // 单账号池也能拿到重试机会（重试占一次名额）
-					releaseHeld()
-					log.Printf("content-blocked (system fingerprint) -> moved system text into first user message, retry")
-					continue
-				}
-			}
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger()
-				body = prompt.Rewrite(body, prompt.Degraded)
-				degradedApplied = true
-				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
+			// Rescue has its own three-attempt budget; account/model failures
+			// still consume MaxRotate. Total outer calls are bounded by MaxRotate+3.
+			if kind == upstream.ErrContentBlocked && rescueBlocked() {
+				delete(tried, acct.UID)
 				releaseHeld()
-				log.Printf("content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+				i--
 				continue
 			}
 			if kind == upstream.ErrContentBlocked {
@@ -1837,20 +2035,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeHTTPError
 				return
 			}
-			// 请求级参数拒绝（11101 请求体解析失败 / 11133 模型供应商拒绝参数 / 11151 空 text 段）：
-			// 与 11115 / 图片无效同一哲学——同一 body 换任何账号都是同样的拒绝，轮转只会
-			// 放大无效请求（每号一次上游调用 + rotateBackoff 占用在途名额）。更要紧的
+			// 请求级参数拒绝（11101 请求体解析失败 / 11133 模型供应商拒绝参数 / 11151 空 text 段 /
+			// 11102 模型 id 不存在）：与 11115 / 图片无效同一哲学——同一 body 换任何账号都是同样的
+			// 拒绝，轮转只会放大无效请求（每号一次上游调用 + rotateBackoff 占用在途名额）。更要紧的
 			// 是：继续轮转后末端会落到「其余保持 503」，把确定失败的请求伪装成
 			// "账号不可用、稍后再试"，客户端于是对必然失败的请求无限重试。立即透传
 			// 上游原文回 400。（11101 吸收上游 fd5c5a6；11133 见 payload.go 实测
-			// 「全号轮转同样被拒」；11151 的空段本该在出站前就补掉，走到这里是兜底）
-			if kind == upstream.ErrBadParams || kind == upstream.ErrModelParamInvalid || kind == upstream.ErrEmptyContent {
+			// 「全号轮转同样被拒」；11151 的空段本该在出站前就补掉，走到这里是兜底；
+			// 11102 见 issue #280：模型 id 不存在时三个号 4.1s 一字不差）
+			if kind == upstream.ErrBadParams || kind == upstream.ErrModelParamInvalid || kind == upstream.ErrEmptyContent || kind == upstream.ErrModelMissing {
 				code, fallback := "bad_params", "chat request body was rejected by upstream"
 				switch kind {
 				case upstream.ErrModelParamInvalid:
 					code, fallback = "model_param_invalid", "request parameters were rejected by the upstream model provider"
 				case upstream.ErrEmptyContent:
 					code, fallback = "empty_content", "a message in the request history has empty content"
+				case upstream.ErrModelMissing:
+					code, fallback = "model_unavailable", "upstream does not have this model id"
 				}
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
@@ -1867,8 +2068,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
-			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+			// 同上：模型级冷却/窗口登记按本轮实际出站的模型，避免降级后把错误记到原模型。
+			h.applyErrorPolicy(acct.UID, kind, string(respBody), curModel, uerr)
 			fail(acct.UID)
+			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) &&
+				!upstream.IsModelBusy(string(respBody)) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
+				i--
+				continue
+			}
 			// 11140 风控连坐（restrict.go）：上游判的是设备/出口而不是单个账号，换号等于
 			// 把下一个号也送进去 → 就地停手，并把这次限制喂给所属域的暂停判定。
 			if h.noteRestriction(acct, kind, string(respBody)) {
@@ -1907,6 +2114,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// max_tokens 补回可用值（与出站抬额度同一口径、按目录封顶，见 upstream.OutputBudgetFloor）。
 			cont := newContinueReaderWithFloor(r.Context(), h.cfg.Upstream, acct, body, clientIP, chatMeta, rc,
 				h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort))
+			cont.narrationOff = h.loadLive().NarrationOff
 			defer cont.Close()
 			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
@@ -1940,6 +2148,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if hv.Payload != "" {
 					frameKind = upstream.FrameKind(hv.Payload)
 				}
+				if frameKind == upstream.ErrContentBlocked {
+					h.rescue.forget(rescueKeyOf())
+					rescueInvalidated = true
+				}
 				if _, requestLevel := requestErrorCodes[frameKind]; requestLevel {
 					// 请求级错误与账号无关：只释放租约、不解绑会话，同 HTTP 路径的 11115 / 图片无效 / 11148。
 					failKeepBinding(acct.UID)
@@ -1953,7 +2165,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				} else {
 					// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
 					kind := frameKind
-					h.applyErrorPolicy(acct.UID, kind, hv.Payload, bareModel, nil)
+					// 与 HTTP ≥400 路径同口径：模型级冷却按本轮实际出站的模型（帧内 6004
+					// 出现在降级重试上时，撞墙的是等价模型，不是请求原模型）。
+					h.applyErrorPolicy(acct.UID, kind, hv.Payload, curModel, nil)
+					if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(hv.Payload) &&
+						!upstream.IsModelBusy(hv.Payload) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
+						i--
+						continue
+					}
 					// 请求本身的错误（内容拦截 / 超长 / 参数 / 工具定义……）以「200 + 首帧 error 帧」
 					// 出现时与 HTTP ≥400 路径同口径：同一 body 换任何账号都是同一个拒绝，立即回 400
 					// 并透传 error 帧原文。否则轮转额度烧完后落到末端 503 no_healthy_account，
@@ -1999,6 +2218,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			default:
 				st.outcome = reqlog.OutcomeSuccess
 			}
+			if sErr == nil && !stats.SawErrorFrame() {
+				learnRescue()
+			}
 			credit, hasCredit := stats.Credit()
 			total, hasTotal := stats.TotalTokens()
 			// 计费字段合法性闸门（流式与聚合共用口径，见 validUsageCost）：只在
@@ -2013,6 +2235,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				bill, credit, total, hasCredit = billedDelta(u)
 			}
 			recordAttempt(acct.UID, bill, credit, hasCredit, attemptStarted, stats.TTFB())
+			// 上游把「该模型 24h 窗口已用百分比」放在末帧 usage.quota 里（#305）：
+			// 达到配置阈值就让 pool 提前停车，不必先撞一次 6004。
+			if _, pct, resetAt, ok := stats.Quota(); ok {
+				h.cfg.Pool.NoteModelQuota(acct.UID, curModel, pct, resetAt)
+			}
 			if n, ok := stats.Thinking(); ok {
 				st.think = n
 			}
@@ -2026,6 +2253,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 单独一行，排障时能一眼区分「没识别到」与「识别到但拒绝」。
 				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, m, len(declaredTools))
+			} else if n := repair.Orphan(); n > 0 {
+				// 正文里有 invoke 头却没有外层 calls 包裹：DeepSeek 系在长上下文下会漏写包裹，
+				// 本仓库的修复器以包裹为锚，这种形态一律透出成正文（客户端不会执行）。
+				// 只报不转：发生率没量到之前，加转换分支是纯风险。见到这条就说明该修了。
+				log.Printf("WARN: [server] stream acct=%s model=%s: 透出 %d 处缺 calls 包裹的 invoke 块（工具调用漏成正文）",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, n)
 			}
 			// issue #44：声明了 tools 却拿到 finish_reason=stop 且全流零 tool_calls ——
 			// 上游把这个形态当正常收尾，客户端据此认为回合完成、工具一次没跑，用户
@@ -2040,8 +2273,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.toolCalls = 1
 			}
 			if len(declaredTools) > 0 && !stats.SawToolCalls() && stats.FinishReason() == "stop" {
-				log.Printf("INFO: [server] stream acct=%s model=%s: finish_reason=stop with zero tool_calls despite %d declared tool(s) (本轮无工具调用，正常收尾)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, len(declaredTools))
+				// 带上用量：tok≈think 时正文几乎是空的（模型想完就收，客户端看到「说到一半」），
+				// tok 远大于 think 才是真的答完了。没有这两个数，事后无法区分这两类收尾。
+				ct, hasCT := stats.Tokens()
+				th, hasTh := stats.Thinking()
+				log.Printf("INFO: [server] stream acct=%s model=%s: finish_reason=stop with zero tool_calls despite %d declared tool(s) (tok=%d think=%d hasTok=%v hasThink=%v 本轮无工具调用，正常收尾)",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, len(declaredTools), ct, th, hasCT, hasTh)
 			}
 			// 正文截断留痕：finish_reason=length 表示上游在输出额度处切断了这一轮。
 			// 此前 reqlog 不记 finish_reason、日志也没有任何 length 行，「回答写到一半
@@ -2069,14 +2306,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			// WARN 信号（issue #92 同步）：曾命中过的模型本次大前缀整段未命中 →
 			// 记一条可行动告警（上游前缀缓存重算，费用数倍放大）。
+			// 本次成功尝试实际服务的模型（降级后 != bareModel）：缓存告警与实测单价都必须
+			// 记在它名下，否则兜底模型的单价记到原模型上，选号会按错的单价挑号。
+			served := attemptModel(curModel, bareModel, peek.Model)
 			if st.hasCache {
-				cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+				cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
 			}
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
 			if hasCredit {
 				st.credit, st.hasCredit = credit, true
-				h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+				h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
 			}
 			rc.Close()
 			return
@@ -2084,6 +2324,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
 		if err != nil {
+			// A rejected/invalid aggregate is not proof that the cached shape works.
+			h.rescue.forget(rescueKeyOf())
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
 			// 上游当时还在正常输出，网关也没出错。此前一律记 502 upstream_parse，把别人掐断
@@ -2141,6 +2383,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		// 非流式路径不会经过 continueReader。浏览器完成控制标记如果被当成
+		// 普通正文返回，Codex 会把回合直接判完成；这里做同样的单次续写保护。
+		if marker := browserCompleteAggregateText(resp); marker != "" {
+			declared, toolTurn := bodyToolShape(body)
+			if declared || toolTurn {
+				if rb, ok := browserCompleteRetryBody(body, resp,
+					h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
+					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
+						if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
+							rc2.Close()
+							u1, _ := resp["usage"].(map[string]any)
+							u2, _ := resp2["usage"].(map[string]any)
+							if u1 != nil || u2 != nil {
+								billUsage = sumUsage(sumUsage(nil, u1), u2)
+							}
+							resp = resp2
+							log.Printf("INFO: [browser-complete] non-stream acct=%s model=%s: 检测到独立浏览器完成控制标记 → 续写一次真正任务",
+								logfmt.Label(acct.UID, acct.Nickname), bareModel)
+						} else {
+							rc2.Close()
+							log.Printf("WARN: [browser-complete] non-stream acct=%s model=%s: 续写聚合失败: %v",
+								logfmt.Label(acct.UID, acct.Nickname), bareModel, e3)
+						}
+					} else if rc2 != nil {
+						rc2.Close()
+						log.Printf("WARN: [browser-complete] non-stream acct=%s model=%s: 续写请求失败（status=%d err=%v）→ 保留原始响应",
+							logfmt.Label(acct.UID, acct.Nickname), bareModel, st2, e2)
+					}
+				}
+			}
+		}
 		// 标记修复（非流式）：把正文里的原生工具调用标记还原成 message.tool_calls。
 		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
@@ -2166,6 +2439,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if modelEcho != "" {
 			resp["model"] = modelEcho
 		}
+		learnRescue()
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess
@@ -2175,13 +2449,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// WARN 信号（issue #92 同步）：与流式路径同口径（st.promptTokens 已由
 		// recordAttempt 按本次观测填入）。
+		served := attemptModel(curModel, bareModel, peek.Model)
 		if st.hasCache {
-			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
+			cacheMissWarn.noteCacheTokens(served, st.promptTokens, int64(st.cacheHit), int64(st.cacheMiss))
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {
 			st.credit, st.hasCredit = credit, true
-			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+			h.cfg.Pool.NoteModelCost(acct.UID, served, credit, total)
 		}
 		return
 	}
@@ -2256,12 +2531,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				code = "waf_ip_blocked"
 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
 			}
-		case upstream.ErrModelBlocked:
-			// 11102「该后端无此模型」：上游原文（下方统一透传）已经写清了原因，但
-			// code 此前停在默认的 no_healthy_account —— 那是"服务端过载"的语义，
-			// 客户端据此会不断重试（#81 里就是 503 → 客户端自动重试 5 次），而真正
-			// 该做的是换个模型。用 400 + 明确的 code 把不可重试的性质讲清楚。
-			// （吸收上游 44d6e04）
+		case upstream.ErrModelMissing, upstream.ErrModelBlocked:
+			// 11102「该模型 id 上游不存在」：上游原文（下方统一透传）已经写清了原因，
+			// 换号无用（模型级，实测全池一字不差）；11158 是「该账号类型无权限」，
+			// 也走同一 code。两种情况都不该给 no_healthy_account —— 那是"服务端过载"
+			// 的语义，客户端据此会不断重试（#81 里就是 503 → 客户端自动重试 5 次），
+			// 而真正该做的是换个模型（11102）或换个有权限的号（11158）。
+			// 用 400 + 明确的 code 把不可重试的性质讲清楚。（吸收上游 44d6e04）
 			code = "model_unavailable"
 			status = http.StatusBadRequest
 		}
@@ -2293,6 +2569,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		status, quota = http.StatusTooManyRequests, true
 		msg = hardCreditMessage
 		hint = upstream.GatewayHint(upstream.ErrHardCredit, "", upstream.HintContext{})
+	} else if ue == nil && modelBlockAllWindowQuota(modelBlock) {
+		// 全池该模型都是「我们自己按窗口百分比提前停的」（#305）：额度确实要等窗口
+		// 重置，但 6004 的业务码不是上游给的，不冒充——用网关自己的 429 额度语义。
+		// 排在余额耗尽之后：一个号连积分都没了，比「窗口快用完」更根本。
+		status, quota = http.StatusTooManyRequests, true
+		msg = "every account's free window for this model is nearly used up; retry after the window resets"
+		hint = fmt.Sprintf("model_quota_window: %d account(s) parked until their window resets", modelBlock.Count)
+		if !modelBlock.Until.IsZero() {
+			hint += "; earliest at " + modelBlock.Until.Format(time.RFC3339)
+		}
 	} else if ue == nil && modelBlockAllQuota(modelBlock) {
 		// 全池该模型的锁都是「用量配额」（6004/6000：上游明说用量已超出频率限制、
 		// 将在某时刻重置）。重置前重试**必然同样失败**，所以按配额语义回 429 + 上游
@@ -2375,9 +2661,21 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			hint = fmt.Sprintf("model_rules: %d/%d account(s) blocked by model rules", blocked, eligible)
 		}
 	}
+	// 成因拆解（issue #276）：有号却选不到时，把五类计数直接塞进 gateway_hint —— 用户
+	// 不必登服务器翻日志就知道该充钱（reserve）、调阈值（floor）、提并发（in_flight_full）
+	// 还是等冷却（cooling）。同一件事此前只有一个 no_healthy_account。
+	if code == "no_healthy_account" && noPick.Total > 0 {
+		if hint != "" {
+			hint += "; "
+		}
+		hint += "no_pick{" + noPick.String() + "}"
+	}
 	if proxypool.IsError(lastErr) {
 		status, code, msg, hint = http.StatusServiceUnavailable, "proxy_unavailable", lastErr.Error(), ""
 		retryAfterSec, quotaCode, quota = 0, 0, false
+	}
+	if noPickFailed {
+		h.logNoSelectable(realm, curModel, status, code, noPick)
 	}
 	if retryAfterSec > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
@@ -2459,6 +2757,21 @@ func modelBlockAllSoftRate(blk pool.ModelBlockStatus) bool {
 // 判据复用 upstream 既有分类：IsModelRateLimit 命中 6004/14003/6000，IsModelBusy
 // 只认 14003——「是模型级限流、但不是瞬时繁忙」即用量配额。锁因不是上游原文
 // （如本地标记串）时不认，保持旧的兜底行为。
+// modelBlockAllWindowQuota 报告「全池该模型被挡」是否清一色是 pool.NoteModelQuota 提前
+// 停的车（Reason 带 QuotaWindowReasonPrefix）。与 modelBlockAllQuota 分开是因为那个
+// 函数认的是上游业务码原文；我们自己的停车没有上游 code，只能靠自己的前缀识别。
+func modelBlockAllWindowQuota(blk pool.ModelBlockStatus) bool {
+	if !blk.Blocked || len(blk.Reasons) == 0 {
+		return false
+	}
+	for _, r := range blk.Reasons {
+		if !strings.HasPrefix(r, pool.QuotaWindowReasonPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func modelBlockAllQuota(blk pool.ModelBlockStatus) bool {
 	if !blk.Blocked || len(blk.Reasons) == 0 {
 		return false
@@ -2632,6 +2945,7 @@ var requestErrorCodes = map[upstream.ErrKind]string{
 	upstream.ErrBadParams:         "bad_params",
 	upstream.ErrModelParamInvalid: "model_param_invalid",
 	upstream.ErrEmptyContent:      "empty_content",
+	upstream.ErrModelMissing:      "model_unavailable",
 }
 
 // applyErrorPolicy 按错误分类对账号施加冷却/禁用/熔断策略（最终版状态机）。
@@ -2659,7 +2973,9 @@ var requestErrorCodes = map[upstream.ErrKind]string{
 //     不冷却/不熔断/不 NoteError/不喂连败；换号必然同样失败，故 chatCompletions
 //     在轮转循环内即刻 400 透传上游原文终止（吸收上游 fd5c5a6）。
 //   - ErrModelParamInvalid → 11133：同上（请求级），零动作 + 循环内即刻 400 终止。
-//   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11102/11158 负缓存避让。
+//   - ErrModelMissing → 零动作：11102/14401「该模型 id 上游不存在」是模型级（换遍全池同一句），
+//     循环内即刻 400 终止。
+//   - ErrModelBlocked → BlockModelBackoff：(账号, 模型) 11158 负缓存避让（换到有权限的号仍可成功）。
 //   - ErrServer → NoteError：喂单一连续失败计数器 fails + 累计错误 errTotal，
 //     达到 breakerThreshold 触发熔断（指数退避）。
 //   - 其他（default：ErrClient/ErrNone）→ 只换号不罚（防雪崩），不喂熔断；ErrClient
@@ -2868,11 +3184,17 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// （不冷却/不熔断/不 NoteError/**不喂连败计数**：连败降权是 ErrClient 这种
 		// 「不知道原因的失败」的兜底，有权威分类的请求级错误不该重复计罚）。
 		// 终止轮转与 400 透传原文由 chatCompletions 的请求级参数分支负责。
+	case upstream.ErrModelMissing:
+		// 11102/14401「该模型 id 在上游不存在」：模型级而非账号级——换遍全池是同一句
+		// （issue #280 实测三号一字不差），轮转只会白打号、并把该号该模型刷进负缓存。
+		// 零动作（不冷却/不熔断/不 NoteError/不喂连败），终止轮转与 400 透传原文由
+		// chatCompletions 的请求级分支负责。
 	case upstream.ErrModelBlocked:
-		// 11102「该后端无此模型」/11158「该账号类型无此模型权限」：
+		// 11158「该账号类型无此模型权限」（不是 11102——那个走上面的请求级分支）：
 		// (账号, 模型) 负缓存避让。复用 modelCooldowns 机制（与 6004 同域），
 		// 选号侧 healthyForModel 对该账号自动避开该模型。
-		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
+		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开——换到有权限的
+		// 账号（如 Pro 号）真能成功，故这里保留轮转。
 		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReasonFor(body))
 	default:
 		// 其余（ErrClient/ErrNone）：只换号不罚（防雪崩），不喂熔断。
@@ -2881,11 +3203,12 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 到这里属防御路径（status>=400 但分类成功），语义不明不喂。
 		if kind == upstream.ErrClient {
 			// 15021 = edgebrowser 的**域名路由策略**拒绝（"domain rejected by via
-			// routing policy"）：域名级判定，同一域名的所有账号返回完全一致的 403，
-			// 与账号健康无关。喂连败会让「连续抓几个 Google 文档」把整个 CN 池逐个
-			// 降到出池（5 次达阈）——这不是账号的问题，故与 ErrContentBlocked 同待遇：
-			// 零动作（/v1/fetch 另有跨域兜底，见 fetch.go）。
-			if upstream.HasCodeMarker(body, "15021") {
+			// routing policy"），15022 = 上游浏览器连不上目标站（ERR_CONNECTION_REFUSED）：
+			// 两者都是域名/边缘级判定，同一 URL 的所有账号返回完全一致的报文，与账号
+			// 健康无关。喂连败会让「连续抓几个 Google 文档」把整个 CN 池逐个降到出池
+			// （5 次达阈）——这不是账号的问题，故与 ErrContentBlocked 同待遇：
+			// 零动作（/v1/fetch 另有换域兜底，见 fetch.go）。
+			if upstream.HasCodeMarker(body, "15021") || upstream.HasCodeMarker(body, "15022") {
 				return
 			}
 			h.cfg.Pool.NoteFailures(uid)

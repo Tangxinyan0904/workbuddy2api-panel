@@ -44,6 +44,8 @@ import (
 // 出口要求的是**零输出**而不是「只回一句『已完成』」：正文是边收边转发的，发出去就
 // 收不回来（`r.frame` 收到 content delta 立刻 emit），那三个字会原样拼在正文末尾
 // （issue #273 现象 3：52B + 9B = 61B，与日志逐字节对得上）。
+//
+// 两条指令都保持中性，不在发给上游的正文里暴露网关身份或实现名称。
 const narrationNudge = "你上一条回复停在一句预告（例如以冒号结尾的「……：」）上就结束了，剩余内容还没写。请紧接着把剩下的部分写完：需要查看文件、执行命令或调用工具就直接调用，不要重复已经写过的内容，不要重新开头，不要道歉或解释。如果你确实已经写完了，什么都不要输出，直接结束这一轮。"
 
 // narrationPromiseNudge 尾部是「我将…/我会…」这类承诺句时用这条。
@@ -385,12 +387,18 @@ const narrationMaxRescues = 2
 // 返回 true 表示已换到新段继续读，调用方直接 return。
 func (r *continueReader) tryNarrationRetry() bool {
 	switch {
+	case r.narrationOff:
+		return r.skip("narration", "disabled")
 	case r.narrationTries >= narrationMaxRescues:
 		return r.skip("narration", "tries_cap")
 	case r.errSeen:
 		return r.skip("narration", "err_frame")
 	case r.toolSeen:
 		return r.skip("narration", "tool_seen")
+	case r.browserIncomplete:
+		return r.skip("narration", "browser_incomplete")
+	case r.browserCompleteTried:
+		return r.skip("narration", "browser_complete_tried")
 	case r.clientGone():
 		return r.skip("narration", "client_gone")
 	case r.outputCapped():
@@ -463,6 +471,7 @@ func (r *continueReader) tryNarrationRetry() bool {
 	}
 	r.narrationTries++
 	r.narrationTextAt = r.text.Len()
+	noteRescue("narration")
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
 	return r.openSegmentAsync(switchNarration, body, func(rc io.ReadCloser) {
 		r.seg++

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
@@ -163,6 +164,37 @@ func TestVideoUpstreamBody(t *testing.T) {
 	}
 }
 
+// TestVideoUpstreamReferenceMaterials 参考素材必须是对象数组（上游 []*v2.ReferenceImages）：
+// 字符串条目补成 {image_url|video_url|audio_url}，已是对象的取对应键或 url，
+// 转不出来的条目丢掉——但原始字段不能漏到尾部透传里。
+func TestVideoUpstreamReferenceMaterials(t *testing.T) {
+	var req map[string]any
+	body := `{"prompt":"x","reference_images":["https://a/1.png",{"image_url":"https://a/2.png"},""],
+	          "reference_videos":["https://a/1.mp4",{"url":"https://a/2.mp4"},{"audio_url":"错键"}],
+	          "reference_audios":"https://a/1.wav","seed":7}`
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatalf("bad fixture: %v", err)
+	}
+	got, err := videoUpstreamBody(req, "m")
+	if err != nil {
+		t.Fatalf("videoUpstreamBody: %v", err)
+	}
+	imgs, _ := got["reference_images"].([]map[string]any)
+	if len(imgs) != 2 || imgs[0]["image_url"] != "https://a/1.png" || imgs[1]["image_url"] != "https://a/2.png" {
+		t.Fatalf("reference_images 应转成 2 条对象（空串丢掉）：%v", got["reference_images"])
+	}
+	vids, _ := got["reference_videos"].([]map[string]any)
+	if len(vids) != 2 || vids[1]["video_url"] != "https://a/2.mp4" {
+		t.Fatalf("video_url 认键失败或错键条目没丢：%v", got["reference_videos"])
+	}
+	if _, ok := got["reference_audios"]; ok {
+		t.Fatalf("非数组的 reference_audios 必须丢掉，不能原样透传：%v", got["reference_audios"])
+	}
+	if got["seed"] != float64(7) {
+		t.Fatalf("未知字段仍应透传：%v", got)
+	}
+}
+
 // TestVideosSubmitAsync 提交 + wait=false：一次上游调用、正确落点、正确 body，立刻回 task id。
 func TestVideosSubmitAsync(t *testing.T) {
 	f := &videoFake{on: func(c videoCall) (int, string) {
@@ -211,7 +243,48 @@ func TestVideosSubmitAsync(t *testing.T) {
 	}
 }
 
-// TestVideosSyncWaitsForCompletion 默认同步等：running→completed，回成品 URL 与实扣积分；
+// TestVideosSubmitDefaultsToAsync 不写 wait 时**立刻**回 task_id，不再同步等到出片（2026-11 兼容修）。
+//
+// 钉住的事实：真实客户端的单次请求预算远小于出片时长。实测 DSH 插件 dsh-imagegen 的提交预算是
+// 120s，而 minimax 出片约 124s、kling 约 473s —— 网关替客户端扛等待时，提交必然在 120s 被掐断
+// （面板日志就是 `video | 499 | total=120.0s | out=interrupted`）：上游任务已建好、积分照扣，
+// 客户端却只收到一次断连。缺省异步之后，客户端拿到 task_id 自己轮询，等待预算归它自己管。
+//
+// 同时钉住第二条：单独给 timeout_seconds 只是「wait:true 时的上限」，不该反过来触发同步等待。
+func TestVideosSubmitDefaultsToAsync(t *testing.T) {
+	f := &videoFake{on: func(c videoCall) (int, string) {
+		switch c.Path {
+		case "/v2/videos/generations":
+			return 200, videoSubmitOK
+		case "/v2/videos/tasks":
+			return 200, videoTaskDone
+		}
+		return 404, `{"code":404,"msg":"unexpected"}`
+	}}
+	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+
+	for _, body := range []string{
+		`{"prompt":"一只猫在草地上奔跑","seconds":4}`,
+		`{"prompt":"一只猫在草地上奔跑","seconds":4,"timeout_seconds":600}`,
+	} {
+		rec := postVideo(t, h, body)
+		if rec.Code != 200 {
+			t.Fatalf("body=%s code=%d body=%s", body, rec.Code, rec.Body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("回程不是 JSON：%s", rec.Body)
+		}
+		if got["task_id"] != videoTestTaskID || got["status"] != "queued" {
+			t.Fatalf("body=%s 应立刻回 task_id + queued：%v", body, got)
+		}
+	}
+	if n := f.count("/v2/videos/tasks"); n != 0 {
+		t.Fatalf("缺省不该同步轮询上游，实际查了 %d 次", n)
+	}
+}
+
+// TestVideosSyncWaitsForCompletion wait=true 显式同步等：running→completed，回成品 URL 与实扣积分；
 // 同一任务再查不会重复记账（台账 Charged 标记）。
 func TestVideosSyncWaitsForCompletion(t *testing.T) {
 	fastVideoPoll(t)
@@ -232,7 +305,7 @@ func TestVideosSyncWaitsForCompletion(t *testing.T) {
 	p := imagePool()
 	h := NewHandler(Config{Pool: p, Upstream: f.client()})
 
-	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4}`)
+	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4,"wait":true}`)
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -288,7 +361,7 @@ func TestVideosFailedTaskReturns502(t *testing.T) {
 	}}
 	p := imagePool()
 	h := NewHandler(Config{Pool: p, Upstream: f.client()})
-	rec := postVideo(t, h, `{"prompt":"x","seconds":4}`)
+	rec := postVideo(t, h, `{"prompt":"x","seconds":4,"wait":true}`)
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("code=%d want 502 body=%s", rec.Code, rec.Body)
 	}
@@ -300,11 +373,15 @@ func TestVideosFailedTaskReturns502(t *testing.T) {
 	}
 }
 
-// TestVideosBadDurationFailsFast 上游 400（时长越界）是请求级错误：只打一次上游、
-// 原样回 400，不换号、不记账号惩罚。
+// TestVideosBadDurationFailsFast 提交阶段 4xx 是上游在建任务之前退回：任务没创建、
+// 积分没扣（实测 14407 时长越界）。池里必须有两个 cn 号才看得出「不换号」，
+// 而且两个号都不能被记连败——否则客户端连着写错参数就把健康号喂出池。
 func TestVideosBadDurationFailsFast(t *testing.T) {
 	f := &videoFake{on: func(c videoCall) (int, string) { return 400, videoBadDuration }}
-	p := imagePool()
+	p := testPoolWith(
+		&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
+		&auth.Auth{UID: "c2", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"},
+	)
 	h := NewHandler(Config{Pool: p, Upstream: f.client()})
 	rec := postVideo(t, h, `{"prompt":"x","seconds":1}`)
 	if rec.Code != 400 {
@@ -315,6 +392,16 @@ func TestVideosBadDurationFailsFast(t *testing.T) {
 	}
 	if n := f.count("/v2/videos/generations"); n != 1 {
 		t.Fatalf("请求级错误不该换号重试，实际打了 %d 次", n)
+	}
+	for _, uid := range []string{"c1", "c2"} {
+		st, ok := p.Status(uid)
+		if !ok {
+			t.Fatalf("%s 不在池里", uid)
+		}
+		if st.Cooling || st.Disabled || st.ErrTotal != 0 || st.BreakerFails != 0 ||
+			st.ConsecutiveFails != 0 || !st.DegradeUntil.IsZero() {
+			t.Fatalf("%s 被处罚了：%+v", uid, st)
+		}
 	}
 }
 
@@ -507,7 +594,7 @@ func TestVideosRecordedInPanel(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/v1/videos", strings.NewReader(`{"prompt":"一只猫","seconds":4}`))
+	req := httptest.NewRequest("POST", "/v1/videos", strings.NewReader(`{"prompt":"一只猫","seconds":4,"wait":true}`))
 	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
 	req.Header.Set("User-Agent", "test-video/1.0")
 	h.ServeHTTP(rec, req)
@@ -531,5 +618,23 @@ func TestVideosRecordedInPanel(t *testing.T) {
 	}
 	if e.ClientIP == "" || !strings.Contains(e.UserAgent, "test-video") {
 		t.Fatalf("事件应带来源（IP/UA）：%+v", e)
+	}
+}
+
+// 上游回执是中文时按字节切会劈开最后一个汉字，客户端收到的错误信息末尾变乱码。
+// 断言「切完仍是合法 UTF-8」而不是断言具体字符数：修法可以换实现，边界不能破。
+func TestClipTextRuneSafe(t *testing.T) {
+	s := strings.Repeat("上游提交回执缺少任务 id", 30) // 纯中文，任意 200 字节切点必落在字符中间
+	for _, n := range []int{1, 2, 3, 5, 7, 200, 199} {
+		got := clipText(s, n)
+		if !utf8.ValidString(got) {
+			t.Fatalf("n=%d 切出非法 UTF-8: %q", n, got)
+		}
+		if !strings.HasSuffix(got, "…") {
+			t.Fatalf("n=%d 应带省略号: %q", n, got)
+		}
+	}
+	if got := clipText("短", 200); got != "短" {
+		t.Fatalf("未超限不该改动: %q", got)
 	}
 }

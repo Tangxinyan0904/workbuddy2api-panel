@@ -1,7 +1,6 @@
 {
   "listen": "127.0.0.1:7863",
   "api_key": "test_key",
-  "auth_dir": "./auths",
   "state_file": "./data/state.json",
   "dns_servers": [],
   "server": {
@@ -50,7 +49,7 @@
     "activity_hours": [10],
     "web_activity_enabled": false,
     "keepalive_hours": [22],
-    "keepalive_refresh_window": "168h",
+    "keepalive_refresh_window": "720h",
     "growth_hours": [11],
     "checkin_enabled": true,
     "travel_enabled": true,
@@ -96,10 +95,14 @@
   "features": {
     "sanitize_blacklist_fingerprints": true,
     "sanitize_brand_scope": "all",
+    "login_bind_proxy": true,
     "proxy_exit_lookup": false,
     "embeddings_enabled": false,
+    "tts_enabled": false,
+    "asr_enabled": false,
     "busy_retry": true,
     "busy_wait_seconds": 60,
+    "narration_enabled": true,
     "watermark_strip_enabled": false,
     "_comment": "three_d_enabled: 混元 3D 总开关（默认 false）。打开后 /v1/3d/* 与 MCP 工具 generate_3d / get_3d_task 才可用。three_d_auto_token: 自动签发（默认 true）——用账号自己的 access token 调官方 /v2/api-keys 换 ck_t_ 临时云凭证，按账号缓存，上游拒绝时自动重签；显式 false 退回手工凭证表。three_d_temp_tokens: 手工覆盖表（键=账号 UID，\"*\" 兜底），填了的账号不再签发；静态 API Key 账号（ck_/pt_ 前缀）签不了。凭证只进内存，不会写日志或回显到面板。",
     "three_d_enabled": false,
@@ -110,6 +113,10 @@
     "_comment": "hidden: 不对外暴露的模型黑名单。裸名=两域都藏；\"cn:xxx\"/\"global:xxx\"=只藏该域。/v1/models 列表过滤 + chat 点名拒绝，面板保存后热生效。allowed: 模型白名单（issue #68），条目语法同 hidden；空数组 = 不启用（默认放行全部）；非空时仅白名单内模型可列出与调用，与 hidden 共存取交集。",
     "hidden": [],
     "allowed": []
+  },
+  "security": {
+    "_comment": "入站访问控制（issue #244）。ip_blacklist: 拒绝的客户端 IP / CIDR 列表，一条一项（裸 IP 或 1.2.3.0/24）。命中即在入口回 403 ip_blocked，不选号、不写请求日志；/healthz 与 /panel/ 豁免（坏规则不会让探活失败、也不会把你关在面板外）。判定用的客户端 IP：直连对端是回环/私网时信 X-Forwarded-For 首段（Caddy 反代、Docker 桥接都属这类），否则用 TCP 对端地址。面板保存后热生效。",
+    "ip_blacklist": []
   },
   "thinking": {
     "_comment": "网关思考档位策略。enabled=false 完全不碰档位；client_priority=true 客户端优先：客户端传了档位就照单全收（含关闭思考），只在缺档时补 default_effort；false 网关优先，按 override_scope 改写客户端档位（level=只改档位、尊重客户端关闭思考；all=连关闭也改写为开启）。default_effort 缺省 high：max 取模型支持的最高档，但思考与正文共用一份输出额度，max 会把预算烧在思考上、正文只剩半句（实测 max 正文 1906 token vs high 3236 token），只有确实要最深推理时才改回 max。也可写 xhigh/medium/low/minimal（模型不支持时落到不高于它的最高支持档）。model_defaults 按模型覆盖目标档：\"cn:xxx\"/\"global:xxx\" 精确到域，裸名两域共用；\"inherit\" 表示不覆盖。面板「模型与档位」页每行的「网关档位」下拉直接写本表（域精确键），配置页仅保留总开关与优先级三选一；保存后热生效。",
@@ -147,6 +154,7 @@
     "cost_explore_interval": "30m",
     "balance_window": "1h",
     "credit_floor": 100,
+    "model_quota_skip_percent": 0,
     "reserve_credits": 10,
     "model_fallback": {}
   },

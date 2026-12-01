@@ -12,9 +12,12 @@ package server
 // 直接看出池子是不是被某一类状态掏空。限流是必须的——一个卡住的池子每秒能产生几十条。
 
 import (
+	"fmt"
 	"log"
 	"sync"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 )
 
 // noSelectLogInterval 同一域两条「选不到号」日志的最小间隔。
@@ -27,7 +30,14 @@ var (
 
 // logNoSelectable 池子里挑不出可派发的账号时记一条（按域限流，每分钟最多一条）。
 // 拿不到池子（未配置）时静默返回，不影响请求路径。
-func (h *Handler) logNoSelectable(realm, model string, modelBlocked bool) {
+//
+// why 由调用方按 pick 的判据顺序算好（pool.NoPickForRealm）：这条日志的价值全在
+// 「是哪一类把号挡完的」——只报 healthy>0 仍然得靠人去猜（issue #276）。
+//
+// status/code 由调用方在错误码定稿后传：这里曾把「503 + 全部熔断」写死，而全量被
+// model_rules 拒绝时实际回的是 400 model_not_allowed，被规则挡下的号还被算进 cooling
+// ——一条 deny 规则就能刷出成片假告警，人第一反应是去查号池健康度（issue #304）。
+func (h *Handler) logNoSelectable(realm, model string, status int, code string, why pool.NoPick) {
 	if h.cfg.Pool == nil {
 		return
 	}
@@ -41,7 +51,12 @@ func (h *Handler) logNoSelectable(realm, model string, modelBlocked bool) {
 	noSelectLast[key] = now
 	noSelectMu.Unlock()
 
-	total, healthy, cooling, disabled, inFlight := h.cfg.Pool.CountsDetailedForRealm(realm)
-	log.Printf("WARN: [pool] no selectable account realm=%q model=%q pool{total=%d healthy=%d cooling=%d disabled=%d in_flight_full=%d} model_blocked=%v —— 该域本请求快速失败（503）；healthy>0 说明是全被在途/积分保底/模型冷却挡住",
-		realm, model, total, healthy, cooling, disabled, inFlight, modelBlocked)
+	tail := fmt.Sprintf("本请求回 %d %s", status, code)
+	if why.RulesBlocked > 0 && why.RulesBlocked == why.Total-why.Disabled-why.Paused-why.Tried {
+		tail += "（可选账号全被 model_rules 拒绝，不是池子故障）"
+	} else if why.Healthy > 0 {
+		tail += "；healthy>0 说明是全被在途/积分保底/保留积分/冷却挡住"
+	}
+	log.Printf("WARN: [pool] no selectable account realm=%q model=%q no_pick{%s} —— %s",
+		realm, model, why.String(), tail)
 }

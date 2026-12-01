@@ -47,7 +47,8 @@ const (
 	ErrContentBlocked                   // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
 	ErrBadParams                        // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrAccountFault                     // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
-	ErrModelBlocked                     // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+	ErrModelBlocked                     // 11158「该账号类型无权使用该模型」→ (账号,模型) 负缓存避让，切到有权限的号
+	ErrModelMissing                     // 11102/14401「该模型 id 在上游不存在」→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrWafBlock                         // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
 	ErrPromptTooLong                    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid                     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
@@ -76,6 +77,8 @@ func (k ErrKind) String() string {
 		return "bad_params"
 	case ErrModelBlocked:
 		return "model_blocked"
+	case ErrModelMissing:
+		return "model_missing"
 	case ErrWafBlock:
 		return "waf_block"
 	case ErrPromptTooLong:
@@ -103,7 +106,10 @@ func (k ErrKind) String() string {
 type Error struct {
 	Kind   ErrKind
 	Status int
-	Msg    string
+	// Code 上游业务信封里的 code（"code":11353 之类）。目前只有 embeddings 链路填 ——
+	// 面板日志要能分清「输入过大(11353)」和「坏音频(15053)」，而诊断只记码不记正文。
+	Code int
+	Msg  string
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
@@ -380,6 +386,24 @@ func IsModelBlocked(status int, body string) bool {
 		strings.Contains(lowerMsg, modelForbiddenMsgMarker)
 }
 
+// IsModelMissing 报告 body 是否是「这个模型 id 在上游不存在」的确定性答复（11102 / 14401，
+// 见 modelBlockMsgMarkers）。
+//
+// 与 IsModelBlocked 的 11158「该账号类型无权限」必须分开处置（issue #280）：11158 换个有权限
+// 的号仍可能成功（实测 global:gpt-6-luna → 11158 not allowed for user type [personal_free_user]），
+// 11102 换了整池都是同一句（实测 display name "DeepSeek-V4.1-Flash" 三个号 4.1s 全 11102，
+// 换成 id "deepseek-v4.1-flash" 立刻 200）——换号只是白打全池。
+func IsModelMissing(status int, body string) bool {
+	if !IsModelBlocked(status, body) {
+		return false
+	}
+	code, msg := modelBlockFields(body)
+	if code == modelForbiddenCode || strings.Contains(strings.ToLower(msg), modelForbiddenMsgMarker) {
+		return false
+	}
+	return true
+}
+
 // modelBlockFields 提取顶层或 error 子对象中的业务 code 与消息。
 func modelBlockFields(body string) (code, msg string) {
 	var root map[string]any
@@ -651,8 +675,9 @@ func ParseRateReset(body string) (time.Time, bool) {
 // Classify 按 HTTP 状态码 + body 判定错误类别。
 //
 // 判定顺序自「严」到「宽」，每层的先后都有语义依据：
-//  0. 11102（IsModelBlocked）——「该后端无此模型」确定性答复，语义最具体，最先判
-//     （只认 400/404，429+11102 属限流语义走第 4 层）。
+//  0. 11102/14401（IsModelMissing）——「该模型 id 上游不存在」确定性答复，语义最具体，
+//     最先判（只认 400/404，429+11102 属限流语义走第 4 层）；11158「该账号类型无权限」
+//     紧随其后（IsModelBlocked），两者处置不同：前者请求级不轮转，后者换号。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
 //  2. sessionDeadMarkers —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
 //     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
@@ -688,10 +713,17 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     错误/通用 4xx 之前，避免落 ErrClient 把健康号轮转一遍。
 //  12. 内容策略/参数错误/其他 4xx —— 通用兜底。
 func Classify(status int, body string) ErrKind {
-	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
+	// 11102「该后端无此模型」须最先判：它是「模型在上游不存在」的确定性答复，语义比
 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 会被更宽的
 	// 4xx 兜底归为 ErrClient（只换号不避让），该坏号会留在池内反复被选中。
+	// 归请求级（ErrModelMissing）而非 (账号,模型) 负缓存：模型 id 不存在时换遍全池是
+	// 同一句（issue #280 实测三号 4.1s 全 11102），轮转只是白打号。
 	// 只认 400/404（见 IsModelBlocked），429+11102 落下方 status==429 层走限流语义。
+	if IsModelMissing(status, body) {
+		return ErrModelMissing
+	}
+	// 11158「该账号类型无权使用该模型」保持 (账号,模型) 负缓存 + 换号：同模型在不同
+	// 账号类型上权限不同，换到有权限的号真能成功（见 IsModelMissing 注释的实测对照）。
 	if IsModelBlocked(status, body) {
 		return ErrModelBlocked
 	}
@@ -786,6 +818,27 @@ func Classify(status int, body string) ErrKind {
 		strings.Contains(body, "工具调用与工具结果不匹配") {
 		return ErrToolMismatch
 	}
+	// 音色未配置（TTS 专用）：上游用 **500 外壳** + code 10000 报
+	// "get voice config failed: voice X not found in Rainbow"，2026-11-20 真号实测。
+	// 音色表是全局配置、与账号无关，同一请求换任何号都是同一句；落 ErrServer 会让
+	// 网关轮转全池并给健康号各记一笔连败（与 11103 同一条代价链）。归请求级。
+	if status >= 500 && strings.Contains(lower, "get voice config failed") {
+		return ErrBadParams
+	}
+	// 15053「ASR recognition failed」：上游 502 + 业务码，指**这段音频**识别不出来
+	// （2026-11-20 实测：裸 PCM 不带容器头必现）。同一个文件换号也是同一句，归请求级；
+	// 落 ErrServer 会为一段坏音频轮转全池并给健康号各记一笔连败。
+	if codeMarker(lower, "15053") {
+		return ErrBadParams
+	}
+	// 11353「TEI 嵌入后端 413（输入过大）」：上游把它套在 HTTP 500 外壳里当服务端错误。
+	// 触发条件由**请求内容**决定（同一 body 换任何账号都是同一句），归请求级；落
+	// ErrServer 会为一条超大 input 轮转全池并给健康号各记一笔连败 —— issue #290 实测
+	// 15 个坏请求熔断 11 个号 30 分钟。只认带 [413] 的形态：不带 413 的 11353 是 TEI
+	// 自身故障，仍按 5xx 处理（换号也是同一堵墙，但至少别把它当成请求的问题）。
+	if codeMarker(lower, "11353") && strings.Contains(lower, "[413]") {
+		return ErrBadParams
+	}
 	if status == http.StatusNotFound {
 		return ErrNotFound
 	}
@@ -819,6 +872,15 @@ func Classify(status int, body string) ErrKind {
 				return ErrImageInvalid
 			}
 		}
+	}
+	// 11103「Backend [x] is not supported」：该模型的**上游后端未启用**（issue #280
+	// 实测：25 个号轮转 25 次全是同一句，上游自带 retry_policy.retry=false）。与
+	// 11102「该后端无此模型」不同——那不是账号权限问题，换遍全池结果一样，故不走
+	// ErrModelBlocked 的 (账号,模型) 负缓存避让，而归请求级零动作 + fail-fast 400：
+	// 落 ErrClient 的代价是每个健康号白记一笔连败，5 次达阈出池，末端 503
+	// no_healthy_account（把「换个模型」报成「账号都挂了」）。
+	if status == http.StatusBadRequest && hasBusinessCode(body, "11103") {
+		return ErrModelParamInvalid
 	}
 	// 11133「模型供应商拒绝了请求参数」（缺/空 messages、模型不支持图片、参数形态与
 	// 该模型版本不符等）与 11135 同族：确定性请求级错误，同一 body 换任何账号都会被
@@ -888,6 +950,12 @@ type Client struct {
 	// 在此留存，供 /v1/models 单列。按 realm 分桶。
 	imageMu     sync.Mutex
 	imageModels map[string][]ModelInfo
+
+	// paidVariantMu/paidVariants 付费变体旁路留存（ModelRateLimitCap.paidId，见
+	// clientpick.go）：客户端菜单把它们并进 freeId 那一行，不进 /v1/models；面板单列并标
+	// paid_variant_of。
+	paidVariantMu sync.Mutex
+	paidVariants  map[string][]ModelInfo
 
 	// imageChargeMu/imageCharges 出图实扣分档观测（见 images.go 的 ImageChargeAgg）：
 	// 键 = 域:模型@尺寸/画质，值 = 该档的样本数/累计/最近一次。内存态，重启清零。
@@ -1852,7 +1920,11 @@ type ModelInfo struct {
 	MaxAllowedSize    int64 // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
 	// GenerationKind 媒体生成类型（"image"/"video"），仅由旁路留存设置（见 images.go）：
 	// 这批模型被 nonChatModel 剔出对话列表，靠它单列到 /v1/models 与面板。
-	GenerationKind     string
+	GenerationKind string
+	// PaidVariantOf 付费变体指向的免费模型 id（ModelRateLimitCap.paidId → freeId，仅由
+	// 旁路留存设置，见 clientpick.go）：这批条目不在客户端菜单里（不进 /v1/models），
+	// 只在面板单列并打「付费变体」标记——免费额度撞顶后按积分继续跑靠它点名。
+	PaidVariantOf      string
 	CanDisableThinking bool   // reasoning.canDisableThinking：思考可关（off 档可用）
 	ReasoningEffort    string // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
 	ReasoningSummary   string // reasoning.summary 推理摘要模式（如 "auto"）
@@ -2027,10 +2099,10 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（降级仅企业端点 + warn）。
-		log.Printf("WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
+		degradedWarnOnce("fetch-models/v3", "WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		degradedWarnOnce("fetch-models/enterprise", "WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
 	}
 	out := mergeModelInfos(v3.infos, enterprise.infos)
 	if len(out) == 0 {
@@ -2183,6 +2255,7 @@ func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
 	// 出图模型旁路留存（供 /v1/models 以 image_generation 标记列出），下面照旧不进对话列表。
 	// 必须在可见性过滤**前**做：媒体模型不在 agent 菜单里，过滤后就拿不到了。
 	c.stashGenerationModels("cn", sortedInfos(byID))
+	c.stashPaidVariants("cn", pick, byID)
 	out := make([]ModelInfo, 0, len(byID))
 	if ids := pick.ordered(byID); ids != nil {
 		for _, id := range ids {
@@ -2563,6 +2636,18 @@ func (c *Client) StoreModelMaxOutForTest(realm string, maxOut map[string]int64) 
 	c.storeModelMaxOut(realm, infos)
 }
 
+// StoreModelRatesForTest 跨包测试钩子：直接写入某域的模型倍率快照（真实路径由
+// storeModelRates 在目录刷新时写入）。用于断言「用量/成本记账的倍率维度跟着实际
+// 出站模型走」这类跨包口径；仅测试引用，字符串原样保存不规范化。
+func (c *Client) StoreModelRatesForTest(realm string, rates map[string]string) {
+	c.effortsMu.Lock()
+	defer c.effortsMu.Unlock()
+	if c.modelRates == nil {
+		c.modelRates = make(map[string]map[string]string)
+	}
+	c.modelRates[realmKey(realm)] = rates
+}
+
 // modelMaxOutSnapshot 返回输出上限快照副本；nil 表示未知（不补默认，行为同旧路径）。
 func (c *Client) modelMaxOutSnapshot(realm string) map[string]int64 {
 	c.effortsMu.RLock()
@@ -2586,6 +2671,25 @@ func (c *Client) ModelRate(realm, model string) string {
 	c.effortsMu.RLock()
 	defer c.effortsMu.RUnlock()
 	return c.modelRates[realmKey(realm)][model]
+}
+
+// ModelRatesSnapshot 返回指定域模型倍率快照副本；空表示未知/尚未刷新过目录。
+// 供只读聚合端点一次取整张倍率表（ModelRate 是单模型查询，逐个取要反复拿锁）。
+func (c *Client) ModelRatesSnapshot(realm string) map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	bucket := c.modelRates[realmKey(realm)]
+	if len(bucket) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(bucket))
+	for k, v := range bucket {
+		cp[k] = v
+	}
+	return cp
 }
 
 // GlobalEffortSnapshot 导出 global 域 effort 能力缓存（探测下发 ∪ 静态兜底合并后的桶），
